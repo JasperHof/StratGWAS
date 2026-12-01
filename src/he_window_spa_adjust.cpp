@@ -3224,6 +3224,17 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
             }
             return it->second;
         };
+        // V' h for the binary co-heritability random-effects null: depends on the component and the
+        // FIXED trait only (h = A_c y1), not on the pair, so it is computed once per (c, trait) instead of
+        // once per pair (an n x K product: the dominant cost of a screened binary test)
+        std::vector< std::map<int, Eigen::VectorXd> > vhcache(A);
+        auto get_vh = [&](int c, int t, const Eigen::VectorXd& wv) -> const Eigen::VectorXd& {
+            std::map<int, Eigen::VectorXd>::iterator it = vhcache[c].find(t);
+            if (it != vhcache[c].end()) return it->second;
+            Eigen::VectorXd Vh(K);
+            for (int j = 0; j < K; ++j) Vh[j] = cd.V.col(j).cast<double>().dot(wv);
+            return vhcache[c].insert(std::make_pair(t, Vh)).first->second;
+        };
         // local genetic score of trait t from the background components (see bg_score), cached
         std::vector< std::map<int, Eigen::VectorXd> > gbgcache(A);
         auto get_gbg = [&](int c, int t) -> const Eigen::VectorXd& {
@@ -3279,8 +3290,7 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         const int trr0 = cb.rand_t[pi];
                         const double hh = wv.squaredNorm();
                         if (hh > 0.0) {
-                            Eigen::VectorXd Vh(K);
-                            for (int j = 0; j < K; ++j) Vh[j] = cd.V.col(j).cast<double>().dot(wv);
+                            const Eigen::VectorXd& Vh = get_vh(c, tc, wv);   // V' h, cached per (component, fixed trait)
                             for (int j = off[c]; j < off[c + 1]; ++j) bmn += Vh[j] * Vh[j];
                             bmn *= g[c];
                             Eigen::VectorXd qp(C + 1);
