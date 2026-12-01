@@ -2511,6 +2511,9 @@ static double g_refine_p = 0.05;
 // computed only for tests whose Gaussian p (same statistic, same null mean and variance, incl. the
 // random-effects term) is below this; the others report the Gaussian p (spa_used = 10). 0 = always exact.
 static double g_coher_bin_screen = 0.01;
+// stricter screen on the light side of a skewed null: tests there go to the exact test if the Gaussian p is
+// below light x screen (env SPARROW_COHER_BIN_LIGHT; 1 = same threshold on both sides)
+static double g_coher_bin_light = 2.0;
 // univariate tests: recompute flagged tests (p < refine_p) conditional on lead variants
 static bool g_cond_lead = false;
 // per-category burden test in the omnibus p-value (univariate, not with conditional = TRUE);
@@ -3445,8 +3448,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                     // the bulk and only fails in the tails (skewed Bernoulli sums at low prevalence), so
                     // tests with Gaussian p >= screen keep it; the rest get the exact test below.
                     // On the LIGHT side of a skewed null (observation opposite to the sign of the third
-                    // cumulant) the Gaussian p is conservative (up to ~10x at p ~ 0.005 with few carriers),
-                    // so there the screen is 10x stricter; on the heavy side it is anti-conservative and
+                    // cumulant) the Gaussian p is conservative (seen up to ~10x with few carriers),
+                    // so there the screen is stricter (x SPARROW_COHER_BIN_LIGHT, default 2); on the heavy side it is anti-conservative and
                     // small p go to the exact test anyway.
                     // Tests whose random trait has a lead background variant are always refitted (below),
                     // which changes the null case probabilities: those are never screened.
@@ -3467,7 +3470,7 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         if (vv > 0.0 && std::isfinite(mu) && std::isfinite(vv)) {
                             const double pz = std::erfc(std::abs(Q - mu) / std::sqrt(2.0 * vv));
                             const bool light = (Q - mu) * k3 < 0.0;
-                            const double scr = light ? std::min(1.0, 10.0 * g_coher_bin_screen) : g_coher_bin_screen;
+                            const double scr = light ? std::min(1.0, g_coher_bin_light * g_coher_bin_screen) : g_coher_bin_screen;
                             if (std::isfinite(pz) && pz >= scr) {
                                 cr.p_spa[c][pi] = std::min(1.0, pz); cr.spa_used[c][pi] = 10;
                                 continue;
@@ -5478,6 +5481,8 @@ Rcpp::List stratgwas_run(const std::string& filename,
     if (!(coher_bin_screen >= 0.0 && coher_bin_screen <= 1.0)) stop("coher_bin_screen must be in [0, 1]");
     g_coher_bin_screen = coher_bin_screen;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_SCREEN")) g_coher_bin_screen = std::atof(e);
+    g_coher_bin_light = 2.0;
+    if (const char* e = std::getenv("SPARROW_COHER_BIN_LIGHT")) g_coher_bin_light = std::max(1.0, std::atof(e));
     if (coher && binary && SPA)
         Rcout << "Binary co-heritability: " << (g_coher_bin_screen > 0.0
                   ? "linear (Gaussian) screen; exact saddlepoint + lattice for tests with p < " + std::to_string(g_coher_bin_screen) + " (others: spa_used = 10)"

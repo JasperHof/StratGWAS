@@ -51,7 +51,7 @@
 #'   other categories of the gene and the flank) when there are any.
 #' @param coher_bin_screen Binary x binary co-heritability only: the exact Bernoulli saddlepoint (slow) is
 #'   computed only for tests whose Gaussian approximation of the same statistic gives p below this
-#'   (default 0.01; 10x stricter on the light side of a skewed null, where the Gaussian p is conservative);
+#'   (default 0.01; 2x stricter on the light side of a skewed null, where the Gaussian p is conservative; env SPARROW_COHER_BIN_LIGHT);
 #'   the other tests report the Gaussian p (spa_used = 10). Tests whose random trait has a lead background
 #'   variant are never screened (they are always refitted). The Gaussian approximation is accurate in the
 #'   bulk but anti-conservative in the tails at low prevalence. 0 = exact for every test.
