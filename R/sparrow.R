@@ -49,6 +49,12 @@
 #'   Independently of refine_p, co-heritability tests are always computed conditional on the
 #'   LEAD background variants (MAF >= 1%, marginal p < 1e-4, at most 10 per trait; from the
 #'   other categories of the gene and the flank) when there are any.
+#' @param coher_bin_screen Binary x binary co-heritability only: the exact Bernoulli saddlepoint (slow) is
+#'   computed only for tests whose Gaussian approximation of the same statistic gives p below this
+#'   (default 0.01; 10x stricter on the light side of a skewed null, where the Gaussian p is conservative);
+#'   the other tests report the Gaussian p (spa_used = 10). Tests whose random trait has a lead background
+#'   variant are never screened (they are always refitted). The Gaussian approximation is accurate in the
+#'   bulk but anti-conservative in the tails at low prevalence. 0 = exact for every test.
 #' @param conditional Univariate only (SPARROW-cond): compute every test conditional on the
 #'   lead background variants (as above) when there are any. Quantitative traits: the lead
 #'   variants are projected out of genotypes and phenotype and all components re-estimated;
@@ -141,7 +147,7 @@ sparrow <- function(filename, pheno, out_file,
                     max_gene_snps = 512, min_gene_snps = 2,
                     acatv_mac = 10, collapse_mac = 5, min_category_mac = 5,
                     spa = TRUE, chr = NULL,
-                    gene_flank = 0, flank_maf = 0.01, refine_p = 0.05, conditional = FALSE,
+                    gene_flank = 0, flank_maf = 0.01, refine_p = 0.05, coher_bin_screen = 0.01, conditional = FALSE,
                     burden_groups = NULL,
                     variant_scores = NULL,
                     score_transform = c("cubic:0.5", "cubic:0.7", "cubic:0.9", "beta:5", "beta:20"),
@@ -390,7 +396,7 @@ sparrow <- function(filename, pheno, out_file,
     chr = chr, out_file = out_file, batch_size = batch_size,
     n_threads = n_threads, burden_groups = bg, variant_weights = vw,
     weights_groups_only = !is.null(vw) && identical(match.arg(score_targets), "groups"),
-    group_vc = gvc)
+    group_vc = gvc, coher_bin_screen = coher_bin_screen)
 
   files <- c(regions = if (is.null(genes)) out_file else NA,
              genes = if (!is.null(genes)) paste0(out_file, ".genes") else NA)

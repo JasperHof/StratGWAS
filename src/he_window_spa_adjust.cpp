@@ -2507,6 +2507,10 @@ static void build_geom(const ChunkDataA& cd, int cov_df, bool spa, bool binary,
 // co-heritability: tests with p below this get the refined (slower) computation; set once in
 // stratgwas_run before any worker starts, read-only afterwards
 static double g_refine_p = 0.05;
+// binary x binary co-heritability: linear (Gaussian) screen. The exact Bernoulli saddlepoint + lattice is
+// computed only for tests whose Gaussian p (same statistic, same null mean and variance, incl. the
+// random-effects term) is below this; the others report the Gaussian p (spa_used = 10). 0 = always exact.
+static double g_coher_bin_screen = 0.01;
 // univariate tests: recompute flagged tests (p < refine_p) conditional on lead variants
 static bool g_cond_lead = false;
 // per-category burden test in the omnibus p-value (univariate, not with conditional = TRUE);
@@ -3426,6 +3430,40 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         gvar = gplug;
                         return bin_mix(cp, bin_test(cp));
                     };
+                    // LINEAR SCREEN (coher_bin_screen): Gaussian approximation of the same statistic,
+                    // Q ~ N(c0 + sum dl h_i pi_i, sum (dl h_i)^2 pi_i (1 - pi_i) + gvar). It is accurate in
+                    // the bulk and only fails in the tails (skewed Bernoulli sums at low prevalence), so
+                    // tests with Gaussian p >= screen keep it; the rest get the exact test below.
+                    // On the LIGHT side of a skewed null (observation opposite to the sign of the third
+                    // cumulant) the Gaussian p is conservative (up to ~10x at p ~ 0.005 with few carriers),
+                    // so there the screen is 10x stricter; on the heavy side it is anti-conservative and
+                    // small p go to the exact test anyway.
+                    // Tests whose random trait has a lead background variant are always refitted (below),
+                    // which changes the null case probabilities: those are never screened.
+                    bool haslead = false;
+                    {
+                        std::vector<int> jl; std::vector<Eigen::VectorXd> q1, c1;
+                        select_leads(c, cb.rand_t[pi], jl, q1, c1, true); haslead = !jl.empty();
+                    }
+                    if (g_coher_bin_screen > 0.0 && !haslead) {
+                        const std::vector<float>& cp0 = cb.cpi[pi];
+                        double mu = 0.0, vv = gvar, k3 = 0.0;
+                        for (int i = 0; i < n; ++i) {
+                            const double ci = dl * wv[i], pp = cp0[i];
+                            mu += wv[i] * cy[i] + ci * pp;
+                            vv += ci * ci * pp * (1.0 - pp);
+                            k3 += ci * ci * ci * pp * (1.0 - pp) * (1.0 - 2.0 * pp);
+                        }
+                        if (vv > 0.0 && std::isfinite(mu) && std::isfinite(vv)) {
+                            const double pz = std::erfc(std::abs(Q - mu) / std::sqrt(2.0 * vv));
+                            const bool light = (Q - mu) * k3 < 0.0;
+                            const double scr = light ? std::min(1.0, 10.0 * g_coher_bin_screen) : g_coher_bin_screen;
+                            if (std::isfinite(pz) && pz >= scr) {
+                                cr.p_spa[c][pi] = std::min(1.0, pz); cr.spa_used[c][pi] = 10;
+                                continue;
+                            }
+                        }
+                    }
                     ExactSpaResult er = bin_test(cb.cpi[pi]);           // plug-in s; averaged below on the final probabilities
                     bool refitted = false;
                     // REFIT. Genetic effects of the BACKGROUND (other components of the gene, flank) on
@@ -3436,11 +3474,6 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                     // probabilities as offset. No background signal -> score 0 -> unchanged.
                     // refitted when p < refine_p, and ALWAYS when the random trait has a lead variant
                     // (p < 1e-4): a decision that does not depend on this test's p-value
-                    bool haslead = false;
-                    {
-                        std::vector<int> jl; std::vector<Eigen::VectorXd> q1, c1;
-                        select_leads(c, cb.rand_t[pi], jl, q1, c1, true); haslead = !jl.empty();
-                    }
                     if (er.converged && (haslead || 2.0 * std::min(er.p_up, er.p_lo) < refine_p)) {
                         // Refit of the random trait's null case probabilities (flagged tests only):
                         //   logit pi = logit pi0 + a + c g_bg + sum_k d_k x_k
@@ -5308,7 +5341,8 @@ Rcpp::List stratgwas_run(const std::string& filename,
                          Rcpp::Nullable<Rcpp::List> burden_groups = R_NilValue,
                          Rcpp::Nullable<Rcpp::NumericMatrix> variant_weights = R_NilValue,
                          bool weights_groups_only = false,
-                         Rcpp::Nullable<Rcpp::CharacterVector> group_vc = R_NilValue) {
+                         Rcpp::Nullable<Rcpp::CharacterVector> group_vc = R_NilValue,
+                         double coher_bin_screen = 0.01) {
     if (chunk_size < 1) stop("chunk_size must be >= 1");
     if (max_gene_snps < 1) stop("max_gene_snps must be >= 1");
     if (min_gene_snps < 1) stop("min_gene_snps must be >= 1");
@@ -5431,6 +5465,13 @@ Rcpp::List stratgwas_run(const std::string& filename,
     pr.gene_flank = (long) std::max(0.0, gene_flank); pr.gene_flank_maf = std::max(0.0, flank_maf);
     if (!(refine_p >= 0.0 && refine_p <= 1.0)) stop("refine_p must be in [0, 1]");
     g_refine_p = refine_p;
+    if (!(coher_bin_screen >= 0.0 && coher_bin_screen <= 1.0)) stop("coher_bin_screen must be in [0, 1]");
+    g_coher_bin_screen = coher_bin_screen;
+    if (const char* e = std::getenv("SPARROW_COHER_BIN_SCREEN")) g_coher_bin_screen = std::atof(e);
+    if (coher && binary && SPA)
+        Rcout << "Binary co-heritability: " << (g_coher_bin_screen > 0.0
+                  ? "linear (Gaussian) screen; exact saddlepoint + lattice for tests with p < " + std::to_string(g_coher_bin_screen) + " (others: spa_used = 10)"
+                  : "exact saddlepoint + lattice for every test") << "\n";
     g_cond_lead = conditional && !coher;
     g_burden = !coher && !g_cond_lead && std::getenv("SPARROW_NO_BURDEN") == 0;
     g_bur_gene = g_burden && std::getenv("SPARROW_NO_GENE_BURDEN") == 0;
