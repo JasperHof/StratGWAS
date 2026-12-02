@@ -2004,6 +2004,9 @@ static ChunkContext setup_context(const std::string& filename, const SEXP pheno_
 // the SPA null floors and the binary cumulant path; the h2 columns are divided
 // by the ORIGINAL phenotypic variance in the driver, so heritabilities from
 // both passes are on one scale.
+// binary x binary co-heritability: null case probabilities of the random trait from a logistic regression on
+// the covariates and the fixed trait (true, default) or on the fixed trait only (false; env SPARROW_COHER_BIN_COVPI=0)
+static bool g_coher_bin_covpi = true;
 static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& offset,
                               bool binary, bool coher,
                               const std::vector< std::pair<int,int> >& pairs,
@@ -2116,6 +2119,44 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
         const double pi0 = (pc < 1.0) ? (prr - p11) / (1.0 - pc) : prr;
         std::vector<double> pvv(n);
         for (int i = 0; i < n; ++i) pvv[i] = ctx.braw[tc][i] ? pi1 : pi0;
+        // Null case probabilities of the random trait GIVEN THE COVARIATES and the fixed trait:
+        // logit P(case) = b0 + Z beta + c * b_fixed (logistic regression, IRLS). Without the covariates
+        // (the two-value pi1 / pi0 above), case status is not exchangeable for covariate-driven traits
+        // (e.g. age for common diseases): the statistic, which includes small covariate-correlated terms
+        // of all individuals (covariate-projected genotypes, environment term), then has a wrong null
+        // mean, and for components with little carrier variance (one ultra-rare pseudo-marker) this
+        // gave impossible p-values (1e-90). At the fitted values the residuals are orthogonal to the
+        // covariates and the fixed trait. SPARROW_COHER_BIN_COVPI=0: old behaviour.
+        if (g_coher_bin_covpi) {
+            const int qz = (int) ctx.covZ.cols(), P2 = qz + 2;
+            Eigen::MatrixXd Xd(n, P2);
+            for (int i = 0; i < n; ++i) {
+                Xd(i, 0) = 1.0;
+                for (int j = 0; j < qz; ++j) Xd(i, 1 + j) = (double) ctx.covZ(i, j);
+                Xd(i, P2 - 1) = ctx.braw[tc][i] ? 1.0 : 0.0;
+            }
+            Eigen::VectorXd yv(n);
+            for (int i = 0; i < n; ++i) yv[i] = ctx.braw[tr][i] ? 1.0 : 0.0;
+            Eigen::VectorXd beta = Eigen::VectorXd::Zero(P2), mu(n);
+            beta[0] = std::log(std::max(prr, 1e-8) / std::max(1.0 - prr, 1e-8));
+            bool ok = false;
+            for (int it = 0; it < 30; ++it) {
+                Eigen::VectorXd eta = Xd * beta, w(n);
+                for (int i = 0; i < n; ++i) { mu[i] = 1.0 / (1.0 + std::exp(-eta[i])); w[i] = std::max(mu[i] * (1.0 - mu[i]), 1e-12); }
+                Eigen::VectorXd grad = Xd.transpose() * (yv - mu);
+                Eigen::MatrixXd H = Xd.transpose() * w.asDiagonal() * Xd;
+                Eigen::LDLT<Eigen::MatrixXd> ld(H);
+                if (ld.info() != Eigen::Success) break;
+                Eigen::VectorXd dlt = ld.solve(grad);
+                if (!dlt.allFinite()) break;
+                beta += dlt;
+                if (dlt.cwiseAbs().maxCoeff() < 1e-8) { ok = true; break; }
+            }
+            if (ok) {
+                Eigen::VectorXd eta = Xd * beta;
+                for (int i = 0; i < n; ++i) pvv[i] = 1.0 / (1.0 + std::exp(-eta[i]));
+            } else Rcpp::Rcout << "note: covariate logistic fit for co-heritability pair " << q << " did not converge; two-value probabilities used\n";
+        }
         prs_pi(tr, ctx.braw[tr], pvv);                  // LOCO PRS of the random trait
         for (int i = 0; i < n; ++i) {
             double pv = pvv[i];
@@ -3379,13 +3420,26 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         }
                         // diagnostics: SPARROW_COHER_DUMP=<dir> writes the null model of every binary
                         // co-heritability test with p < 1e-6 (first 200) for checking against Monte Carlo
-                        if (er.converged && 2.0 * std::min(er.p_up, er.p_lo) < 1e-6) {
+                        // SPARROW_COHER_DUMP_P (default 1e-6): p threshold; SPARROW_COHER_DUMP_MAX (default 200): number of files.
+                        // Header: Q c0 n_terms n_rest t1 t2 c K p start category m_c gvar
+                        static const double dump_p = std::getenv("SPARROW_COHER_DUMP_P") ? std::atof(std::getenv("SPARROW_COHER_DUMP_P")) : 1e-6;
+                        static const int dump_max = std::getenv("SPARROW_COHER_DUMP_MAX") ? std::atoi(std::getenv("SPARROW_COHER_DUMP_MAX")) : 200;
+                        if (er.converged && 2.0 * std::min(er.p_up, er.p_lo) < dump_p) {
                             static const char* ddir = std::getenv("SPARROW_COHER_DUMP");
                             static std::atomic<int> ndump(0);
-                            if (ddir) { const int id = ndump++; if (id < 200) {
+                            if (ddir) { const int id = ndump++; if (id < dump_max) {
                                 char fn[1024]; std::snprintf(fn, sizeof(fn), "%s/coher_dump_%d.txt", ddir, id);
                                 if (FILE* f = std::fopen(fn, "w")) {
-                                    std::fprintf(f, "%.17g %.17g %zu %zu %d %d %d %d %.6g\n", Q, c0, terms.size(), br.c.size(), t1, t2, c, K, 2.0 * std::min(er.p_up, er.p_lo));
+                                    const std::string cnm = (c < (int) cd.cat_name.size()) ? cd.cat_name[c] : std::string("flank");
+                                    std::fprintf(f, "%.17g %.17g %zu %zu %d %d %d %d %.6g %ld %s %d %.17g\n", Q, c0, terms.size(), br.c.size(), t1, t2, c, K,
+                                                 2.0 * std::min(er.p_up, er.p_lo), (long) cd.start, cnm.c_str(), off[c + 1] - off[c], br.gv);
+                                    // observed carrier ("terms") part: sum over the exact terms of dl h_i b_i (one line)
+                                    double tobs = 0.0;
+                                    for (size_t r = 0; r < big.size(); ++r) {
+                                        const int i = big[r];
+                                        tobs += dl * wv[i] * std::round((Y(i, cb.rand_t[pi]) - (double) cy[i]) / dl);
+                                    }
+                                    std::fprintf(f, "%.17g\n", tobs);
                                     for (size_t r = 0; r < terms.size(); ++r) std::fprintf(f, "%.17g %.17g\n", terms[r].v[1], std::exp(terms[r].lp[1]));
                                     for (size_t g2 = 0; g2 < br.c.size(); ++g2) std::fprintf(f, "%.17g %.17g %.17g\n", br.c[g2], br.p[g2], br.w[g2]);
                                     std::fclose(f);
@@ -5483,6 +5537,8 @@ Rcpp::List stratgwas_run(const std::string& filename,
     if (const char* e = std::getenv("SPARROW_COHER_BIN_SCREEN")) g_coher_bin_screen = std::atof(e);
     g_coher_bin_light = 2.0;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_LIGHT")) g_coher_bin_light = std::max(1.0, std::atof(e));
+    g_coher_bin_covpi = true;
+    if (const char* e = std::getenv("SPARROW_COHER_BIN_COVPI")) g_coher_bin_covpi = std::atoi(e) != 0;
     if (coher && binary && SPA)
         Rcout << "Binary co-heritability: " << (g_coher_bin_screen > 0.0
                   ? "linear (Gaussian) screen; exact saddlepoint + lattice for tests with p < " + std::to_string(g_coher_bin_screen) + " (others: spa_used = 10)"
