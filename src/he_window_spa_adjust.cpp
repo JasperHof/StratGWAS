@@ -2128,34 +2128,66 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
         // gave impossible p-values (1e-90). At the fitted values the residuals are orthogonal to the
         // covariates and the fixed trait. SPARROW_COHER_BIN_COVPI=0: old behaviour.
         if (g_coher_bin_covpi) {
-            const int qz = (int) ctx.covZ.cols(), P2 = qz + 2;
+            // design [1, covariates scaled to unit SD (constant columns dropped), b_fixed]; Newton-Raphson with
+            // step halving, converged on the relative change of the deviance (as glm). Under (quasi-)separation,
+            // e.g. a sex-specific trait with sex as covariate, the coefficients diverge but the fitted values
+            // converge (to ~0 / 1): the last iterate is then used. Two-value fallback only on numerical failure.
+            const int qz = (int) ctx.covZ.cols();
+            std::vector<int> keepc; std::vector<double> csd;
+            for (int j = 0; j < qz; ++j) {
+                double m = 0.0, v = 0.0;
+                for (int i = 0; i < n; ++i) m += ctx.covZ(i, j);
+                m /= n;
+                for (int i = 0; i < n; ++i) { const double d = ctx.covZ(i, j) - m; v += d * d; }
+                v /= std::max(1, n - 1);
+                if (v > 1e-12) { keepc.push_back(j); csd.push_back(std::sqrt(v)); }
+            }
+            const int P2 = (int) keepc.size() + 2;
             Eigen::MatrixXd Xd(n, P2);
             for (int i = 0; i < n; ++i) {
                 Xd(i, 0) = 1.0;
-                for (int j = 0; j < qz; ++j) Xd(i, 1 + j) = (double) ctx.covZ(i, j);
+                for (size_t j = 0; j < keepc.size(); ++j) Xd(i, 1 + j) = (double) ctx.covZ(i, keepc[j]) / csd[j];
                 Xd(i, P2 - 1) = ctx.braw[tc][i] ? 1.0 : 0.0;
             }
             Eigen::VectorXd yv(n);
             for (int i = 0; i < n; ++i) yv[i] = ctx.braw[tr][i] ? 1.0 : 0.0;
-            Eigen::VectorXd beta = Eigen::VectorXd::Zero(P2), mu(n);
+            auto dev_of = [&](const Eigen::VectorXd& bt, Eigen::VectorXd& mu_out) -> double {
+                const Eigen::VectorXd eta = Xd * bt; double dv = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    const double e = std::min(std::max(eta[i], -30.0), 30.0);
+                    const double mu = 1.0 / (1.0 + std::exp(-e)); mu_out[i] = mu;
+                    dv -= 2.0 * (yv[i] > 0.5 ? std::log(std::max(mu, 1e-300)) : std::log(std::max(1.0 - mu, 1e-300)));
+                }
+                return dv;
+            };
+            Eigen::VectorXd beta = Eigen::VectorXd::Zero(P2), mu(n), mu_new(n);
             beta[0] = std::log(std::max(prr, 1e-8) / std::max(1.0 - prr, 1e-8));
-            bool ok = false;
-            for (int it = 0; it < 30; ++it) {
-                Eigen::VectorXd eta = Xd * beta, w(n);
-                for (int i = 0; i < n; ++i) { mu[i] = 1.0 / (1.0 + std::exp(-eta[i])); w[i] = std::max(mu[i] * (1.0 - mu[i]), 1e-12); }
-                Eigen::VectorXd grad = Xd.transpose() * (yv - mu);
-                Eigen::MatrixXd H = Xd.transpose() * w.asDiagonal() * Xd;
+            double dev = dev_of(beta, mu);
+            bool ok = std::isfinite(dev), conv = false;
+            for (int it = 0; it < 100 && ok; ++it) {
+                Eigen::VectorXd w(n);
+                for (int i = 0; i < n; ++i) w[i] = std::max(mu[i] * (1.0 - mu[i]), 1e-10);
+                const Eigen::VectorXd grad = Xd.transpose() * (yv - mu);
+                const Eigen::MatrixXd H = Xd.transpose() * w.asDiagonal() * Xd;
                 Eigen::LDLT<Eigen::MatrixXd> ld(H);
-                if (ld.info() != Eigen::Success) break;
+                if (ld.info() != Eigen::Success) { ok = false; break; }
                 Eigen::VectorXd dlt = ld.solve(grad);
-                if (!dlt.allFinite()) break;
-                beta += dlt;
-                if (dlt.cwiseAbs().maxCoeff() < 1e-8) { ok = true; break; }
+                if (!dlt.allFinite()) { ok = false; break; }
+                double step = 1.0, dnew = NAN; Eigen::VectorXd bnew;
+                for (int h = 0; h < 30; ++h) {                       // step halving
+                    bnew = beta + step * dlt; dnew = dev_of(bnew, mu_new);
+                    if (std::isfinite(dnew) && dnew <= dev + 1e-8 * std::abs(dev)) break;
+                    step *= 0.5;
+                }
+                if (!std::isfinite(dnew)) { ok = false; break; }
+                const double rel = std::abs(dev - dnew) / (std::abs(dnew) + 0.1);
+                beta = bnew; mu = mu_new; dev = dnew;
+                if (rel < 1e-10) { conv = true; break; }
             }
-            if (ok) {
-                Eigen::VectorXd eta = Xd * beta;
-                for (int i = 0; i < n; ++i) pvv[i] = 1.0 / (1.0 + std::exp(-eta[i]));
-            } else Rcpp::Rcout << "note: covariate logistic fit for co-heritability pair " << q << " did not converge; two-value probabilities used\n";
+            if (ok && mu.allFinite()) {
+                for (int i = 0; i < n; ++i) pvv[i] = mu[i];
+                if (!conv) Rcpp::Rcout << "note: covariate logistic fit for co-heritability pair " << q << " stopped after 100 iterations (separation?); last fitted values used\n";
+            } else Rcpp::Rcout << "note: covariate logistic fit for co-heritability pair " << q << " failed numerically; two-value probabilities used\n";
         }
         prs_pi(tr, ctx.braw[tr], pvv);                  // LOCO PRS of the random trait
         for (int i = 0; i < n; ++i) {
