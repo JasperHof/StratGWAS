@@ -3408,8 +3408,13 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                             e.v[1] = dl * wv[i]; e.lp[1] = std::log(pr);
                             terms.push_back(e);
                         }
-                        // the rest: EXACT CGF of its Bernoulli terms, grouped by (pi, coefficient rounded
-                        // to 1e-3 of its SD; the group uses the mean coefficient). A Gaussian for the rest
+                        // the rest: EXACT CGF of its Bernoulli terms, grouped by (pi, coefficient). The
+                        // coefficient is rounded to 1e-3 of the rest's SD and pi to 0.01 on the logit scale
+                        // (with covariate-aware pi every individual has its own pi: without rounding there
+                        // would be ~n groups, and every CGF evaluation would cost O(n)); each group uses
+                        // its mean coefficient and mean pi. The rounding error of the null MEAN, sum_i c_i pi_i
+                        // - sum_g w_g c_g p_g, is added to c0, so that the mean stays exact; the change of the
+                        // variance is of order (0.005)^2 relative and negligible. A Gaussian for the rest
                         // is not good enough at low prevalence: the rest is then a sum of many
                         // Bernoulli(0.01) terms, i.e. Poisson-like and skewed (anti-conservative tails).
                         double vr = 0.0;
@@ -3420,21 +3425,29 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         }
                         BernRest br; br.gv = gvar;
                         if (vr > 0.0) {
-                            const double step = 1e-3 * std::sqrt(vr);
-                            std::map< std::pair<float, long>, std::pair<double, double> > grp;
+                            const double step = 1e-3 * std::sqrt(vr), lstep = 0.01;
+                            struct GAcc { double sc = 0.0, sp = 0.0, scp = 0.0, w = 0.0; };
+                            std::map< std::pair<long, long>, GAcc > grp;
+                            double mexact = 0.0;
                             for (int i = 0; i < n; ++i) {
                                 if (isbig[i]) continue;
                                 const double ci = dl * wv[i];
                                 if (ci == 0.0) continue;
-                                std::pair<double, double>& gg = grp[std::make_pair(cp[i], std::lround(ci / step))];
-                                gg.first += ci; gg.second += 1.0;
+                                const double pi_i = std::min(std::max((double) cp[i], 1e-12), 1.0 - 1e-12);
+                                const long lk = std::lround(std::log(pi_i / (1.0 - pi_i)) / lstep);
+                                GAcc& gg = grp[std::make_pair(lk, std::lround(ci / step))];
+                                gg.sc += ci; gg.sp += pi_i; gg.w += 1.0;
+                                mexact += ci * pi_i;
                             }
                             br.c.reserve(grp.size()); br.p.reserve(grp.size()); br.w.reserve(grp.size());
-                            for (std::map< std::pair<float, long>, std::pair<double, double> >::const_iterator it = grp.begin(); it != grp.end(); ++it) {
-                                br.c.push_back(it->second.first / it->second.second);
-                                br.p.push_back(std::min(std::max((double) it->first.first, 1e-12), 1.0 - 1e-12));
-                                br.w.push_back(it->second.second);
+                            double mgroup = 0.0;
+                            for (std::map< std::pair<long, long>, GAcc >::const_iterator it = grp.begin(); it != grp.end(); ++it) {
+                                const double cg = it->second.sc / it->second.w;
+                                const double pg = std::min(std::max(it->second.sp / it->second.w, 1e-12), 1.0 - 1e-12);
+                                br.c.push_back(cg); br.p.push_back(pg); br.w.push_back(it->second.w);
+                                mgroup += it->second.w * cg * pg;
                             }
+                            c0 += mexact - mgroup;            // exact null mean of the rest
                         }
                         const std::vector<double> nolam;
                         ExactSpaResult er; er.converged = false;
