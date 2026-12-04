@@ -1398,6 +1398,9 @@ struct CoherBin {
     std::vector< std::vector<float> > cpi;   // P(random = case | fixed trait)
     std::vector< std::vector<float> > cylo;  // phenotype value if a control
     std::vector<double> cvbar;               // mean Bernoulli variance of the random trait, delta^2 mean pi (1 - pi)
+    std::vector< std::vector<float> > cdl;   // marginal null mean: Delta_i = P(random | fixed = 1, x_i) - P(random | fixed = 0, x_i)
+    std::vector< std::vector<float> > cpa;   //                     p_i = P(fixed = case | x_i)
+    std::vector<double> ckbar;               //                     mean_i Delta_i p_i (1 - p_i)
     // all vectors have 2 entries per pair: [q] conditions on the lower-prevalence trait, [q + NP] on the other
     bool active;
     CoherBin() : active(false) {}
@@ -2017,6 +2020,61 @@ static bool g_coher_bin_swap = false;     // diagnostics: condition on the HIGHE
 // covariance (e.g. through different variants), at a clear cost in power.
 static bool g_coher_bin_two = true;
 static bool g_coher_bin_cross = false;
+// MARGINAL NULL MEAN (default; SPARROW_COHER_BIN_MARG=0: the patch20 centring). With the fixed trait as covariate
+// of the random trait, each conditional test compares Q with a null mean that contains
+//   S = delta sum_i h_i Delta_i (b1_i - p_i),   Delta_i = P(b2 | b1 = 1, x_i) - P(b2 | b1 = 0, x_i),  p_i = P(b1 | x_i),
+// i.e. (phenotypic slope) x (the fixed trait's own quadratic form at the component). That is right when the fixed
+// trait is not heritable there; when it is, the test asks whether the genetic covariance equals slope x genetic
+// variance of the fixed trait (adjustment for a heritable covariate): false positives with the sign opposite to the
+// phenotypic correlation, and lost power for shared effects with its sign. Under "no genetic covariance" only the
+// NON-genetic part of the fixed trait predicts the random trait, and that part is unknown. So S is not subtracted:
+// it is replaced by its expectation without an effect of the fixed trait,
+//   E0 = delta delta1 sum_i (A_c)_ii Delta_i p_i (1 - p_i),
+// and its variance, sum_i (delta h_i)^2 Delta_i^2 p_i (1 - p_i) + (delta delta1 mean_i[Delta_i p_i (1 - p_i)])^2 tr(A_c^2),
+// is added to the null as a Gaussian term. No estimate of the fixed trait's effects enters the mean.
+static bool g_coher_bin_marg = true;
+// Logistic regression y ~ Xd (first column = intercept) with observation weights wt (Newton-Raphson with step
+// halving, converged on the relative change of the deviance; as the pair fit in build_pheno_stats). Returns
+// false on numerical failure; mu = fitted probabilities (last iterate if not converged, e.g. separation).
+static bool logit_fit_weighted(const Eigen::MatrixXd& Xd, const Eigen::VectorXd& yv, const Eigen::VectorXd& wt,
+                               double p_init, Eigen::VectorXd& mu) {
+    const int n = (int) Xd.rows(), P = (int) Xd.cols();
+    auto dev_of = [&](const Eigen::VectorXd& bt, Eigen::VectorXd& mu_out) -> double {
+        const Eigen::VectorXd eta = Xd * bt; double dv = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double e = std::min(std::max(eta[i], -30.0), 30.0);
+            const double m = 1.0 / (1.0 + std::exp(-e)); mu_out[i] = m;
+            dv -= 2.0 * wt[i] * (yv[i] > 0.5 ? std::log(std::max(m, 1e-300)) : std::log(std::max(1.0 - m, 1e-300)));
+        }
+        return dv;
+    };
+    Eigen::VectorXd beta = Eigen::VectorXd::Zero(P), mu_new(n); mu.resize(n);
+    beta[0] = std::log(std::max(p_init, 1e-8) / std::max(1.0 - p_init, 1e-8));
+    double dev = dev_of(beta, mu);
+    if (!std::isfinite(dev)) return false;
+    for (int it = 0; it < 100; ++it) {
+        Eigen::VectorXd w(n);
+        for (int i = 0; i < n; ++i) w[i] = wt[i] * std::max(mu[i] * (1.0 - mu[i]), 1e-10);
+        const Eigen::VectorXd grad = Xd.transpose() * (wt.array() * (yv - mu).array()).matrix();
+        const Eigen::MatrixXd H = Xd.transpose() * w.asDiagonal() * Xd;
+        Eigen::LDLT<Eigen::MatrixXd> ld(H);
+        if (ld.info() != Eigen::Success) return false;
+        const Eigen::VectorXd dlt = ld.solve(grad);
+        if (!dlt.allFinite()) return false;
+        double step = 1.0, dnew = NAN; Eigen::VectorXd bnew;
+        for (int h = 0; h < 30; ++h) {
+            bnew = beta + step * dlt; dnew = dev_of(bnew, mu_new);
+            if (std::isfinite(dnew) && dnew <= dev + 1e-8 * std::abs(dev)) break;
+            step *= 0.5;
+        }
+        if (!std::isfinite(dnew)) return false;
+        const double rel = std::abs(dev - dnew) / (std::abs(dnew) + 0.1);
+        beta = bnew; mu = mu_new; dev = dnew;
+        if (rel < 1e-10) break;
+    }
+    return mu.allFinite();
+}
+
 static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& offset,
                               bool binary, bool coher,
                               const std::vector< std::pair<int,int> >& pairs,
@@ -2110,6 +2168,11 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
     S.cb.cond_t.assign(ND * NP, 0); S.cb.rand_t.assign(ND * NP, 0);
     S.cb.cpi.assign(ND * NP, std::vector<float>(n, 0.f));
     S.cb.cylo.assign(ND * NP, std::vector<float>(n, 0.f));
+    const bool marg = g_coher_bin_marg && ND == 2;
+    if (marg) {
+        S.cb.cdl.assign(ND * NP, std::vector<float>(n, 0.f)); S.cb.cpa.assign(ND * NP, std::vector<float>(n, 0.f));
+        S.cb.ckbar.assign(ND * NP, 0.0);
+    } else { S.cb.cdl.clear(); S.cb.cpa.clear(); S.cb.ckbar.clear(); }
     for (int qd = 0; qd < ND * NP; ++qd) {
         const int q = qd % NP; const bool second = qd >= NP;
         const int a = pairs[q].first, b = pairs[q].second;
@@ -2131,6 +2194,9 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
         const double pi0 = (pc < 1.0) ? (prr - p11) / (1.0 - pc) : prr;
         std::vector<double> pvv(n);
         for (int i = 0; i < n; ++i) pvv[i] = ctx.braw[tc][i] ? pi1 : pi0;
+        // marginal null mean: Delta_i and p_i (two-value defaults; replaced below by the covariate fits)
+        std::vector<double> dlv, pav;
+        if (marg) { dlv.assign(n, pi1 - pi0); pav.assign(n, pc); }
         // Null case probabilities of the random trait GIVEN THE COVARIATES and the fixed trait:
         // logit P(case) = b0 + Z beta + c * b_fixed (logistic regression, IRLS). Without the covariates
         // (the two-value pi1 / pi0 above), case status is not exchangeable for covariate-driven traits
@@ -2196,6 +2262,32 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
                 beta = bnew; mu = mu_new; dev = dnew;
                 if (rel < 1e-10) { conv = true; break; }
             }
+            if (ok && mu.allFinite() && marg) {
+                // Delta_i from the fitted model: the other value of b_fixed shifts the linear predictor by its coefficient
+                const double cf = beta[P2 - 1] * 1.0;
+                Eigen::VectorXd wt(n);
+                for (int i = 0; i < n; ++i) {
+                    const double m0 = std::min(std::max(mu[i], 1e-12), 1.0 - 1e-12), lg = std::log(m0 / (1.0 - m0));
+                    const bool b1 = ctx.braw[tc][i] != 0;
+                    const double e = std::min(std::max(b1 ? lg - cf : lg + cf, -30.0), 30.0), mo = 1.0 / (1.0 + std::exp(-e));
+                    dlv[i] = b1 ? (m0 - mo) : (mo - m0);
+                    wt[i] = std::abs(dlv[i]);
+                }
+                // p_i = P(fixed = case | covariates): logistic regression weighted by |Delta_i|, so that
+                // sum_i x_i Delta_i (b1_i - p_i) = 0 exactly for the intercept and every covariate: the parts of
+                // the statistic that are linear in the covariates over ALL individuals (covariate-projected
+                // genotypes, environment term) then cancel exactly, whatever the fit of the covariate model
+                const double wm = wt.mean();
+                if (wm > 1e-12) wt /= wm; else wt.setOnes();
+                Eigen::VectorXd y1(n), mu1;
+                for (int i = 0; i < n; ++i) y1[i] = ctx.braw[tc][i] ? 1.0 : 0.0;
+                const Eigen::MatrixXd Xc = Xd.leftCols(P2 - 1);
+                if (logit_fit_weighted(Xc, y1, wt, pc, mu1)) for (int i = 0; i < n; ++i) pav[i] = mu1[i];
+                else {
+                    wt.setOnes();
+                    if (logit_fit_weighted(Xc, y1, wt, pc, mu1)) for (int i = 0; i < n; ++i) pav[i] = mu1[i];
+                }
+            }
             if (ok && mu.allFinite()) {
                 for (int i = 0; i < n; ++i) pvv[i] = mu[i];
                 if (!conv) Rcpp::Rcout << "note: covariate logistic fit for co-heritability pair " << q << " stopped after 100 iterations (separation?); last fitted values used\n";
@@ -2210,6 +2302,15 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
             S.cb.cvbar[qd] += pv * (1.0 - pv);
         }
         S.cb.cvbar[qd] *= ctx.bdelta[tr] * ctx.bdelta[tr] / n;
+        if (marg) {
+            double kb = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double p1 = std::min(std::max(pav[i], 1e-8), 1.0 - 1e-8);
+                S.cb.cdl[qd][i] = (float) dlv[i]; S.cb.cpa[qd][i] = (float) p1;
+                kb += dlv[i] * p1 * (1.0 - p1);
+            }
+            S.cb.ckbar[qd] = kb / n;
+        }
     }
     S.cb.active = true;
 }
@@ -3318,6 +3419,7 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
         // FIXED trait only (h = A_c y1), not on the pair, so it is computed once per (c, trait) instead of
         // once per pair (an n x K product: the dominant cost of a screened binary test)
         std::vector< std::map<int, Eigen::VectorXd> > vhcache(A);
+        std::vector<Eigen::VectorXd> mdcache(A); std::vector<char> mdhave(A, 0);     // diag(A_c), marginal null mean
         auto get_vh = [&](int c, int t, const Eigen::VectorXd& wv) -> const Eigen::VectorXd& {
             std::map<int, Eigen::VectorXd>::iterator it = vhcache[c].find(t);
             if (it != vhcache[c].end()) return it->second;
@@ -3366,7 +3468,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                     // one direction: the exact conditional test given the fixed trait cb.cond_t[pd].
                     //   two = false: the previous test (random-effects term, averaging over s, own Gaussian screen)
                     //   two = true : fixed-effects test with the additional Gaussian variance gv_extra, always exact
-                    auto one_dir = [&](const int pd, const bool two, const double gv_extra, double& p_out, int& used_out) {
+                    auto one_dir = [&](const int pd, const bool two, const double gv_extra, const double qshift, double& p_out, int& used_out) {
+                    const double Qt = Q + qshift;        // marginal null mean: observed statistic moved by S - E0 (0 otherwise)
                     const int tc = cb.cond_t[pd];
                     const Eigen::VectorXd& wv = get_h(c, tc);
                     const double dl = cb.cdelta[pd];
@@ -3471,14 +3574,14 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         const std::vector<double> nolam;
                         ExactSpaResult er; er.converged = false;
                         if (!terms.empty() || !br.c.empty() || br.gv > 0.0) {
-                            er = exact_spa_solve(Q, terms, nolam, nolam, c0, &br);
+                            er = exact_spa_solve(Qt, terms, nolam, nolam, c0, &br);
                             // saddlepoint first; for p < 0.1 (or if it fails) the lattice convolution
                             // (coher_grid_solve: terms centred at their most likely value)
                             if (!terms.empty() && !er.exact &&
                                 (!er.converged || std::min(er.p_up, er.p_lo) < 0.1)) {
                                 std::vector<double> tv(terms.size()), tp(terms.size());
                                 for (size_t r = 0; r < terms.size(); ++r) { tv[r] = terms[r].v[1]; tp[r] = std::exp(terms[r].lp[1]); }
-                                ExactSpaResult eg = coher_grid_solve(Q, tv, tp, &br, c0);
+                                ExactSpaResult eg = coher_grid_solve(Qt, tv, tp, &br, c0);
                                 if (eg.converged) er = eg;
                             }
                         }
@@ -3495,7 +3598,7 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                                 char fn[1024]; std::snprintf(fn, sizeof(fn), "%s/coher_dump_%d.txt", ddir, id);
                                 if (FILE* f = std::fopen(fn, "w")) {
                                     const std::string cnm = (c < (int) cd.cat_name.size()) ? cd.cat_name[c] : std::string("flank");
-                                    std::fprintf(f, "%.17g %.17g %zu %zu %d %d %d %d %.6g %ld %s %d %.17g\n", Q, c0, terms.size(), br.c.size(), t1, t2, c, K,
+                                    std::fprintf(f, "%.17g %.17g %zu %zu %d %d %d %d %.6g %ld %s %d %.17g\n", Qt, c0, terms.size(), br.c.size(), t1, t2, c, K,
                                                  2.0 * std::min(er.p_up, er.p_lo), (long) cd.start, cnm.c_str(), off[c + 1] - off[c], br.gv);
                                     // observed carrier ("terms") part: sum over the exact terms of dl h_i b_i (one line)
                                     double tobs = 0.0;
@@ -3632,7 +3735,7 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                     return;
                     };
                     double p_fin = NA_REAL; int u_fin = -1;
-                    if (!g_coher_bin_two) one_dir(pi, false, 0.0, p_fin, u_fin);
+                    if (!g_coher_bin_two) one_dir(pi, false, 0.0, 0.0, p_fin, u_fin);
                     else {
                         // TWO-DIRECTION TEST. Var(Q) under "no genetic covariance" has three parts:
                         //   noise x noise, signal(trait 1) x noise(trait 2), signal(trait 2) x noise(trait 1).
@@ -3648,7 +3751,10 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         // tr(A_c^2) = Tinv(c, c), and enters the exact test as an additional Gaussian variance.
                         const int NPc = (int) pairs.size();
                         double mu2[2], vB[2], k3[2], v00[2], ex[2], pz[2], scr[2]; bool lead[2], okm = true;
+                        double sh[2] = {0.0, 0.0}, vW[2] = {0.0, 0.0};      // marginal null mean: shift S - E0 and its variance
+                        const bool marg = g_coher_bin_marg && !cb.cdl.empty();
                         const double tra2 = std::max(Tinv(c, c), 0.0);
+                        if (marg && !mdhave[c]) { coher_mdiag(cd.V, off, C, g, Tinv, c, env, n, mdcache[c]); mdhave[c] = 1; }
                         for (int d = 0; d < 2; ++d) {
                             const int pd = pi + d * NPc, tcd = cb.cond_t[pd];
                             const Eigen::VectorXd& wv = get_h(c, tcd);
@@ -3662,16 +3768,37 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                                 s3 += ci * ci * ci * pp * (1.0 - pp) * (1.0 - 2.0 * pp);
                             }
                             mu2[d] = m1; vB[d] = v1; k3[d] = s3;
+                            if (marg) {
+                                // the fixed trait's 0/1 value is recovered from the other direction, where it is the random trait
+                                const int pdo = pi + (1 - d) * NPc;
+                                const double d1 = cb.cdelta[pdo], id1 = (d1 != 0.0) ? 1.0 / d1 : 0.0;
+                                const std::vector<float>& cy1 = cb.cylo[pdo];
+                                const std::vector<float>& dlt = cb.cdl[pd]; const std::vector<float>& pa = cb.cpa[pd];
+                                const Eigen::VectorXd& md = mdcache[c];
+                                double sS = 0.0, sE = 0.0, sV = 0.0;
+                                for (int i = 0; i < n; ++i) {
+                                    const double ci = dl * wv[i], Dl = dlt[i], p1 = pa[i];
+                                    const double b1 = ((Y(i, tcd) - (double) cy1[i]) * id1 > 0.5) ? 1.0 : 0.0;
+                                    const double kap = Dl * p1 * (1.0 - p1);
+                                    sS += ci * Dl * (b1 - p1);
+                                    sE += md[i] * kap;
+                                    sV += ci * ci * Dl * kap;
+                                }
+                                const double sc = dl * d1 * cb.ckbar[pd];
+                                sh[d] = sS - dl * d1 * sE;
+                                vW[d] = std::max(0.0, sV) + sc * sc * tra2;
+                                if (!std::isfinite(sh[d]) || !std::isfinite(vW[d])) { sh[d] = 0.0; vW[d] = 0.0; }
+                            }
                             v00[d] = cb.cvbar[pd] * (yty[tcd] / std::max(1, n - gm.cov_df)) * tra2;
                             std::vector<int> jl; std::vector<Eigen::VectorXd> q1, c1;
                             select_leads(c, cb.rand_t[pd], jl, q1, c1, true); lead[d] = !jl.empty();
                             if (!(v1 > 0.0) || !std::isfinite(m1) || !std::isfinite(v1)) okm = false;
                         }
                         for (int d = 0; d < 2; ++d) {
-                            ex[d] = (g_coher_bin_cross && okm) ? std::max(0.0, vB[1 - d] - v00[1 - d]) : 0.0;
+                            ex[d] = ((g_coher_bin_cross && okm) ? std::max(0.0, vB[1 - d] - v00[1 - d]) : 0.0) + vW[d];
                             if (!okm) { pz[d] = 0.0; scr[d] = 1.0; continue; }
-                            pz[d] = std::erfc(std::abs(Q - mu2[d]) / std::sqrt(2.0 * (vB[d] + ex[d])));
-                            const bool light = (Q - mu2[d]) * k3[d] < 0.0;
+                            pz[d] = std::erfc(std::abs(Q + sh[d] - mu2[d]) / std::sqrt(2.0 * (vB[d] + ex[d])));
+                            const bool light = (Q + sh[d] - mu2[d]) * k3[d] < 0.0;
                             scr[d] = light ? std::min(1.0, g_coher_bin_light * g_coher_bin_screen) : g_coher_bin_screen;
                         }
                         // Gaussian screen: the larger p decides, so the exact tests are only needed when BOTH
@@ -3680,8 +3807,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                             p_fin = std::min(1.0, std::max(pz[0], pz[1])); u_fin = 10;
                         } else {
                             double p0 = NA_REAL, p1 = NA_REAL; int u0 = -1, u1 = -1;
-                            one_dir(pi, true, ex[0], p0, u0);
-                            one_dir(pi + NPc, true, ex[1], p1, u1);
+                            one_dir(pi, true, ex[0], sh[0], p0, u0);
+                            one_dir(pi + NPc, true, ex[1], sh[1], p1, u1);
                             if (u0 == 4 && u1 == 4) { p_fin = std::max(p0, p1); u_fin = 4; }
                         }
                     }
@@ -5666,6 +5793,8 @@ Rcpp::List stratgwas_run(const std::string& filename,
     g_coher_bin_two = true; g_coher_bin_cross = false;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_TWO")) g_coher_bin_two = std::atoi(e) != 0;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_CROSS")) g_coher_bin_cross = std::atoi(e) != 0;
+    g_coher_bin_marg = true;
+    if (const char* e = std::getenv("SPARROW_COHER_BIN_MARG")) g_coher_bin_marg = std::atoi(e) != 0;
     g_coher_bin_re = true;                      // diagnostics: SPARROW_COHER_BIN_RE=0 drops the random-effects term
     if (const char* e = std::getenv("SPARROW_COHER_BIN_RE")) g_coher_bin_re = std::atoi(e) != 0;
     if (coher && binary && SPA)
@@ -5674,7 +5803,7 @@ Rcpp::List stratgwas_run(const std::string& filename,
                   : "exact saddlepoint + lattice for every test") << "\n";
     if (coher && binary && SPA)
         Rcout << "Binary co-heritability null: " << (g_coher_bin_two
-                  ? std::string("TWO-DIRECTION test (max p of the exact tests conditional on either trait") + (g_coher_bin_cross ? ", with cross term" : ", no cross term") + "; no random-effects term)"
+                  ? std::string("TWO-DIRECTION test (max p of the exact tests conditional on either trait") + (g_coher_bin_cross ? ", with cross term" : ", no cross term") + "; no random-effects term" + (g_coher_bin_marg ? "; MARGINAL null mean: the fixed trait's own quadratic form is not subtracted, its variance is added" : "; conditional null mean (patch20)") + ")"
                   : std::string("one direction (conditional on the lower-prevalence trait), random-effects term, s averaged")) << "\n";
     g_cond_lead = conditional && !coher;
     g_burden = !coher && !g_cond_lead && std::getenv("SPARROW_NO_BURDEN") == 0;
