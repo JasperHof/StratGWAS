@@ -1401,6 +1401,11 @@ struct CoherBin {
     std::vector< std::vector<float> > cdl;   // marginal null mean: Delta_i = P(random | fixed = 1, x_i) - P(random | fixed = 0, x_i)
     std::vector< std::vector<float> > cpa;   //                     p_i = P(fixed = case | x_i)
     std::vector<double> ckbar;               //                     mean_i Delta_i p_i (1 - p_i)
+    // MIXED pairs (binary = FALSE run, one 0/1 trait and one quantitative trait; patch23): only the direction with the
+    // binary trait random is exact ([q], fixed = the quantitative trait); [q + NP] has cond_t = -1 (Gaussian direction).
+    std::vector<char>   mixed;               // per pair: handled by the exact block
+    std::vector<char>   ccont;               // per direction: the fixed trait is continuous
+    std::vector<double> cvq;                 //   its variance given the covariates
     // all vectors have 2 entries per pair: [q] conditions on the lower-prevalence trait, [q + NP] on the other
     bool active;
     CoherBin() : active(false) {}
@@ -1636,6 +1641,8 @@ struct ChunkContext {
     // binary raw 0/1 per trait (only when binary && coher), analysis order
     std::vector< std::vector<unsigned char> > braw;
     std::vector<double> prev, bdelta;
+    // binary = FALSE co-heritability with some 0/1 columns (e.g. quantitative x binary): is_bin marks them
+    bool mixed = false; std::vector<char> is_bin;
     // alpha values. alphas[0] is the PRIMARY one: it weights the genotypes as
     // read, and every vg / h2 estimate is at that value. Any further
     // values are used ONLY for association p-values, which are ACAT-combined
@@ -2045,6 +2052,16 @@ static bool g_coher_bin_marg = true;
 // heritable-covariate bias). z_d = Q / sqrt(V_d); reported p = max(p_1, p_2), valid when at most one trait is
 // heritable at the component, whichever it is (strong sparse effects of the other trait no longer leak into the test).
 static bool g_coher_q_two = true;
+// MIXED pairs (patch23, default; SPARROW_COHER_MIXED=0: all pairs Gaussian as in patch22). In a quantitative run
+// (binary = FALSE) with 0/1 columns, a pair of one 0/1 and one quantitative trait gets, in the direction in which the
+// BINARY trait is random, the exact conditional Bernoulli test of the binary co-heritability code (saddlepoint +
+// lattice) instead of a normal approximation, which is anti-conservative in the far tail for low-prevalence traits
+// with few carriers. Its null is MARGINAL: P(case | covariates) only (not conditional on the quantitative trait, which
+// would treat its genetic part as environment), the observed statistic moved by E0 = delta sum_i (A_c)_ii Delta_i v and
+// an extra Gaussian variance (delta v mean_i Delta_i)^2 tr(A_c^2) for the shared environment (Delta_i = gamma pi_i (1 - pi_i),
+// gamma = slope of logit P(case) on the quantitative trait, v = its variance given the covariates): the Bernoulli
+// version of the Gaussian V = h' Sigma_b h + e_ab^2 tr(A_c^2). The other direction (quantitative trait random) stays Gaussian.
+static bool g_coher_mixed = true;
 // Logistic regression y ~ Xd (first column = intercept) with observation weights wt (Newton-Raphson with step
 // halving, converged on the relative change of the deviance; as the pair fit in build_pheno_stats). Returns
 // false on numerical failure; mu = fitted probabilities (last iterate if not converged, e.g. separation).
@@ -2171,6 +2188,90 @@ static void build_pheno_stats(const ChunkContext& ctx, const Eigen::MatrixXd& of
     const int NP = (int) pairs.size();
     S.ycross.resize(NP);
     for (int q = 0; q < NP; ++q) S.ycross[q] = S.Y.col(pairs[q].first).dot(S.Y.col(pairs[q].second));
+    if (!binary && ctx.mixed && g_coher_mixed && g_coher_q_two && !ctx.braw.empty() && (int) ctx.is_bin.size() == (int) S.Y.cols()) {
+        // ---- MIXED pairs: direction [q] fixes the quantitative trait, the 0/1 trait is random ----
+        S.cb.k22.assign(NP, 0.0); S.cb.cdelta.assign(2 * NP, 0.0); S.cb.cvbar.assign(2 * NP, 0.0);
+        S.cb.cond_t.assign(2 * NP, -1); S.cb.rand_t.assign(2 * NP, -1);
+        S.cb.cpi.assign(2 * NP, std::vector<float>()); S.cb.cylo.assign(2 * NP, std::vector<float>());
+        S.cb.cdl.assign(2 * NP, std::vector<float>()); S.cb.cpa.assign(2 * NP, std::vector<float>());
+        S.cb.ckbar.assign(2 * NP, 0.0); S.cb.mixed.assign(NP, 0); S.cb.ccont.assign(2 * NP, 0); S.cb.cvq.assign(2 * NP, 0.0);
+        // design [1, covariates scaled to unit SD (constant columns dropped)], shared by all pairs
+        const int qz = (int) ctx.covZ.cols();
+        std::vector<int> keepc; std::vector<double> csd;
+        for (int j = 0; j < qz; ++j) {
+            double m = 0.0, v = 0.0;
+            for (int i = 0; i < n; ++i) m += ctx.covZ(i, j);
+            m /= n;
+            for (int i = 0; i < n; ++i) { const double d = ctx.covZ(i, j) - m; v += d * d; }
+            v /= std::max(1, n - 1);
+            if (v > 1e-12) { keepc.push_back(j); csd.push_back(std::sqrt(v)); }
+        }
+        const int P1 = (int) keepc.size() + 1;
+        Eigen::MatrixXd Xc(n, P1);
+        for (int i = 0; i < n; ++i) { Xc(i, 0) = 1.0; for (size_t j = 0; j < keepc.size(); ++j) Xc(i, 1 + j) = (double) ctx.covZ(i, keepc[j]) / csd[j]; }
+        int nmix = 0;
+        for (int q = 0; q < NP; ++q) {
+            const int a = pairs[q].first, b = pairs[q].second;
+            if (ctx.is_bin[a] == ctx.is_bin[b]) continue;
+            const int tr = ctx.is_bin[a] ? a : b, tc = (tr == a) ? b : a;      // tr: the 0/1 trait (random), tc: quantitative (fixed)
+            const double prr = ctx.prev[tr];
+            if (!(prr > 0.0 && prr < 1.0) || !(ctx.bdelta[tr] != 0.0)) continue;
+            // quantitative trait, scaled for the fit
+            double ym = 0.0, ys = 0.0;
+            for (int i = 0; i < n; ++i) ym += S.Y(i, tc);
+            ym /= n;
+            for (int i = 0; i < n; ++i) ys += (S.Y(i, tc) - ym) * (S.Y(i, tc) - ym);
+            ys = std::sqrt(ys / std::max(1, n - 1));
+            if (!(ys > 0.0)) continue;
+            Eigen::MatrixXd Xd(n, P1 + 1); Xd.leftCols(P1) = Xc;
+            for (int i = 0; i < n; ++i) Xd(i, P1) = (S.Y(i, tc) - ym) / ys;
+            Eigen::VectorXd yv(n), wt = Eigen::VectorXd::Ones(n), mu;
+            for (int i = 0; i < n; ++i) yv[i] = ctx.braw[tr][i] ? 1.0 : 0.0;
+            // logistic regression of the 0/1 trait on [1, covariates, quantitative trait]: coefficient gamma
+            // recovered from the fitted values (the score is linear in the design, so a weighted LS of the
+            // fitted logits on the design returns the coefficients exactly)
+            if (!logit_fit_weighted(Xd, yv, wt, prr, mu)) { Rcpp::Rcout << "note: logistic fit for mixed co-heritability pair " << q << " failed; pair left to the Gaussian test\n"; continue; }
+            Eigen::VectorXd lg(n);
+            for (int i = 0; i < n; ++i) { const double m0 = std::min(std::max(mu[i], 1e-12), 1.0 - 1e-12); lg[i] = std::log(m0 / (1.0 - m0)); }
+            const Eigen::VectorXd coef = Xd.colPivHouseholderQr().solve(lg);
+            const double gam = coef[P1] / ys;                                   // per unit of the quantitative trait
+            // MARGINAL null of the 0/1 trait: P(case | covariates) only. Conditioning on the quantitative trait would
+            // treat its genetic part as environment (heritable-covariate bias), and at a gene where the quantitative
+            // trait is heritable the carriers' fitted probabilities would be extrapolated far from the null.
+            Eigen::VectorXd mu0;
+            if (!logit_fit_weighted(Xc, yv, wt, prr, mu0)) { Rcpp::Rcout << "note: covariate logistic fit for mixed co-heritability pair " << q << " failed; pair left to the Gaussian test\n"; continue; }
+            std::vector<double> pvv(n);
+            for (int i = 0; i < n; ++i) pvv[i] = mu0[i];
+            prs_pi(tr, ctx.braw[tr], pvv);
+            const int qd = q;
+            S.cb.cond_t[qd] = tc; S.cb.rand_t[qd] = tr; S.cb.cdelta[qd] = ctx.bdelta[tr];
+            S.cb.cpi[qd].assign(n, 0.f); S.cb.cylo[qd].assign(n, 0.f);
+            for (int i = 0; i < n; ++i) {
+                double pv = pvv[i];
+                if (pv < 1e-8) pv = 1e-8; if (pv > 1.0 - 1e-8) pv = 1.0 - 1e-8;
+                S.cb.cpi[qd][i] = (float) pv;
+                S.cb.cylo[qd][i] = (float)(S.Y(i, tr) - (double) ctx.braw[tr][i] * ctx.bdelta[tr]);
+                S.cb.cvbar[qd] += pv * (1.0 - pv);
+            }
+            S.cb.cvbar[qd] *= ctx.bdelta[tr] * ctx.bdelta[tr] / n;
+            // shared environment with the quantitative trait (Gaussian analogue: V = h' Sigma_b h + e_ab^2 tr(A_c^2), mean 0):
+            // with the marginal Bernoulli null the first term is the exact Bernoulli part; what remains is the mean
+            // E0 = delta sum_i (A_c)_ii Delta_i v and the variance (delta v mean_i Delta_i)^2 tr(A_c^2), with
+            // Delta_i = gamma pi_i (1 - pi_i) (slope of P(case) per unit of the quantitative trait) and v its
+            // variance given the covariates.
+            Eigen::VectorXd yq(n);
+            for (int i = 0; i < n; ++i) yq[i] = S.Y(i, tc);
+            const Eigen::VectorXd b0 = (Xc.transpose() * Xc).ldlt().solve(Xc.transpose() * yq);
+            const double vq = (yq - Xc * b0).squaredNorm() / std::max(1, n - P1);
+            S.cb.cdl[qd].assign(n, 0.f);
+            double kb = 0.0;
+            for (int i = 0; i < n; ++i) { const double pv = std::min(std::max(pvv[i], 1e-8), 1.0 - 1e-8), dd = gam * pv * (1.0 - pv); S.cb.cdl[qd][i] = (float) dd; kb += dd; }
+            S.cb.ckbar[qd] = kb / n * vq; S.cb.ccont[qd] = 1; S.cb.cvq[qd] = vq;
+            S.cb.mixed[q] = 1; ++nmix;
+        }
+        S.cb.active = nmix > 0;
+        return;
+    }
     if (!binary || ctx.braw.empty()) return;
     // exact conditional Bernoulli saddlepoint inputs (see bern_spa_solve). The
     // gap delta cancels identically in the p-value, so the ORIGINAL phenotype's
@@ -3476,7 +3577,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                 // with |delta h_i| >= 0.05 SD, are kept as exact two-point terms; the rest enters
                 // through its exact (grouped) Bernoulli CGF. The terms are combined by saddlepoint
                 // or, when that fails or p < 0.1, by the lattice convolution of coher_grid_solve.
-                if (binary && cb.active) {
+                const bool mixp = !binary && cb.active && !cb.mixed.empty() && cb.mixed[pi];
+                if ((binary && cb.active) || mixp) {
                     // one direction: the exact conditional test given the fixed trait cb.cond_t[pd].
                     //   two = false: the previous test (random-effects term, averaging over s, own Gaussian screen)
                     //   two = true : fixed-effects test with the additional Gaussian variance gv_extra, always exact
@@ -3747,7 +3849,7 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                     return;
                     };
                     double p_fin = NA_REAL; int u_fin = -1;
-                    if (!g_coher_bin_two) one_dir(pi, false, 0.0, 0.0, p_fin, u_fin);
+                    if (!g_coher_bin_two && !mixp) one_dir(pi, false, 0.0, 0.0, p_fin, u_fin);
                     else {
                         // TWO-DIRECTION TEST. Var(Q) under "no genetic covariance" has three parts:
                         //   noise x noise, signal(trait 1) x noise(trait 2), signal(trait 2) x noise(trait 1).
@@ -3764,11 +3866,27 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         const int NPc = (int) pairs.size();
                         double mu2[2], vB[2], k3[2], v00[2], ex[2], pz[2], scr[2]; bool lead[2], okm = true;
                         double sh[2] = {0.0, 0.0}, vW[2] = {0.0, 0.0};      // marginal null mean: shift S - E0 and its variance
-                        const bool marg = g_coher_bin_marg && !cb.cdl.empty();
+                        const bool marg = (g_coher_bin_marg || mixp) && !cb.cdl.empty();
                         const double tra2 = std::max(Tinv(c, c), 0.0);
                         if (marg && !mdhave[c]) { coher_mdiag(cd.V, off, C, g, Tinv, c, env, n, mdcache[c]); mdhave[c] = 1; }
+                        bool gauss[2] = {false, false};
                         for (int d = 0; d < 2; ++d) {
                             const int pd = pi + d * NPc, tcd = cb.cond_t[pd];
+                            if (tcd < 0) {
+                                // GAUSSIAN direction of a mixed pair (patch22): fixed = the 0/1 trait, random = the quantitative trait
+                                gauss[d] = true; lead[d] = false; mu2[d] = 0.0; k3[d] = 0.0; v00[d] = 0.0;
+                                const int tq = cb.cond_t[pi + (1 - d) * NPc], tb = cb.rand_t[pi + (1 - d) * NPc];
+                                prep_trait(tb);
+                                const Eigen::VectorXd bb = Acat[c] * acache[tb];
+                                const T2& tqp = get_t2(c, tq); const T2& tbp = get_t2(c, tb);
+                                double e12g = s12[env];
+                                const double ecg = 0.999 * std::sqrt(tqp.e2 * tbp.e2);
+                                if (e12g > ecg) e12g = ecg; if (e12g < -ecg) e12g = -ecg;
+                                const double ecc = Tinv(c, env);
+                                vB[d] = bb.dot(tqp.P0 * bb) + ecc * ecc * rcache[tb] * tqp.e2 + e12g * e12g * tra2;
+                                if (!(vB[d] > 0.0) || !std::isfinite(vB[d])) okm = false;
+                                continue;
+                            }
                             const Eigen::VectorXd& wv = get_h(c, tcd);
                             const double dl = cb.cdelta[pd];
                             const std::vector<float>& cy = cb.cylo[pd]; const std::vector<float>& cp0 = cb.cpi[pd];
@@ -3780,7 +3898,18 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                                 s3 += ci * ci * ci * pp * (1.0 - pp) * (1.0 - 2.0 * pp);
                             }
                             mu2[d] = m1; vB[d] = v1; k3[d] = s3;
-                            if (marg) {
+                            if (marg && cb.ccont.size() > (size_t) pd && cb.ccont[pd]) {
+                                // continuous fixed trait (mixed pair, marginal Bernoulli null): observed Q - E0, extra variance
+                                // (delta v mean Delta)^2 tr(A_c^2)
+                                const std::vector<float>& dlt = cb.cdl[pd];
+                                const Eigen::VectorXd& md = mdcache[c]; const double vq = cb.cvq[pd];
+                                double sE = 0.0;
+                                for (int i = 0; i < n; ++i) sE += md[i] * dlt[i] * vq;
+                                const double sc = dl * cb.ckbar[pd];
+                                sh[d] = -dl * sE;
+                                vW[d] = sc * sc * tra2;
+                                if (!std::isfinite(sh[d]) || !std::isfinite(vW[d])) { sh[d] = 0.0; vW[d] = 0.0; }
+                            } else if (marg) {
                                 // the fixed trait's 0/1 value is recovered from the other direction, where it is the random trait
                                 const int pdo = pi + (1 - d) * NPc;
                                 const double d1 = cb.cdelta[pdo], id1 = (d1 != 0.0) ? 1.0 / d1 : 0.0;
@@ -3807,7 +3936,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                             if (!(v1 > 0.0) || !std::isfinite(m1) || !std::isfinite(v1)) okm = false;
                         }
                         for (int d = 0; d < 2; ++d) {
-                            ex[d] = ((g_coher_bin_cross && okm) ? std::max(0.0, vB[1 - d] - v00[1 - d]) : 0.0) + vW[d];
+                            if (gauss[d]) { ex[d] = 0.0; pz[d] = okm ? std::erfc(std::abs(Q) / std::sqrt(2.0 * vB[d])) : 0.0; scr[d] = g_coher_bin_screen; continue; }
+                            ex[d] = ((g_coher_bin_cross && okm && !gauss[1 - d]) ? std::max(0.0, vB[1 - d] - v00[1 - d]) : 0.0) + vW[d];
                             if (!okm) { pz[d] = 0.0; scr[d] = 1.0; continue; }
                             pz[d] = std::erfc(std::abs(Q + sh[d] - mu2[d]) / std::sqrt(2.0 * (vB[d] + ex[d])));
                             const bool light = (Q + sh[d] - mu2[d]) * k3[d] < 0.0;
@@ -3819,8 +3949,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                             p_fin = std::min(1.0, std::max(pz[0], pz[1])); u_fin = 10;
                         } else {
                             double p0 = NA_REAL, p1 = NA_REAL; int u0 = -1, u1 = -1;
-                            one_dir(pi, true, ex[0], sh[0], p0, u0);
-                            one_dir(pi + NPc, true, ex[1], sh[1], p1, u1);
+                            if (gauss[0]) { p0 = pz[0]; u0 = okm ? 4 : -1; } else one_dir(pi, true, ex[0], sh[0], p0, u0);
+                            if (gauss[1]) { p1 = pz[1]; u1 = okm ? 4 : -1; } else one_dir(pi + NPc, true, ex[1], sh[1], p1, u1);
                             if (u0 == 4 && u1 == 4) { p_fin = std::max(p0, p1); u_fin = 4; }
                         }
                     }
@@ -5823,6 +5953,8 @@ Rcpp::List stratgwas_run(const std::string& filename,
     g_coher_bin_marg = true;
     g_coher_q_two = true;
     if (const char* e = std::getenv("SPARROW_COHER_Q_TWO")) g_coher_q_two = std::atoi(e) != 0;
+    g_coher_mixed = true;
+    if (const char* e = std::getenv("SPARROW_COHER_MIXED")) g_coher_mixed = std::atoi(e) != 0;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_MARG")) g_coher_bin_marg = std::atoi(e) != 0;
     g_coher_bin_re = true;                      // diagnostics: SPARROW_COHER_BIN_RE=0 drops the random-effects term
     if (const char* e = std::getenv("SPARROW_COHER_BIN_RE")) g_coher_bin_re = std::atoi(e) != 0;
@@ -5954,6 +6086,36 @@ Rcpp::List stratgwas_run(const std::string& filename,
     // ---- per-variant saddlepoint for single binary traits (optional) ----------------
     if (binary && binary_raw.isNull())
         stop("binary = TRUE needs binary_raw (the original 0/1 phenotypes, one column per trait); sparrow() passes it automatically");
+    if (!binary && coher && binary_raw.isNotNull()) {
+        // quantitative co-heritability with some 0/1 columns (sparrow() passes the raw phenotypes): mixed pairs (patch23)
+        Rcpp::NumericMatrix braw(binary_raw.get());
+        if (braw.ncol() != P) stop("binary_raw must have one column per phenotype");
+        const int n = ctx.n_inds;
+        ctx.braw.assign(P, std::vector<unsigned char>()); ctx.is_bin.assign(P, 0);
+        ctx.prev.assign(P, 0.0); ctx.bdelta.assign(P, 0.0); ctx.ncase.assign(P, 0.0);
+        int nb = 0;
+        for (int t = 0; t < P; ++t) {
+            bool ok = true;
+            for (int i = 0; i < n && ok; ++i) { const double v = braw(ctx.pheno_keep[i], t); if (!(v == 0.0 || v == 1.0)) ok = false; }
+            if (!ok) continue;
+            double ym = 0.0;
+            for (int i = 0; i < n; ++i) ym += ctx.Y(i, t);
+            ym /= n;
+            double sumb = 0.0, bty = 0.0, yy = 0.0;
+            std::vector<unsigned char> bt(n);
+            for (int i = 0; i < n; ++i) {
+                const double v = braw(ctx.pheno_keep[i], t), yc = ctx.Y(i, t) - ym;
+                bt[i] = (unsigned char) v; sumb += v; bty += v * yc; yy += yc * yc;
+            }
+            if (!(bty > 0.0) || sumb <= 0.0 || sumb >= n) continue;
+            ctx.braw[t].swap(bt); ctx.is_bin[t] = 1; ctx.prev[t] = sumb / n; ctx.ncase[t] = sumb; ctx.bdelta[t] = yy / bty; ++nb;
+        }
+        ctx.mixed = nb > 0 && nb < P;
+        if (ctx.mixed && g_coher_mixed && g_coher_q_two && SPA)
+            Rcout << "Co-heritability: " << nb << " of " << P << " traits are 0/1: pairs of a 0/1 and a quantitative trait get the exact "
+                  << "Bernoulli test in the direction with the 0/1 trait random (patch23)\n";
+        if (!ctx.mixed) { ctx.braw.clear(); ctx.is_bin.clear(); }
+    }
     if (binary && binary_raw.isNotNull()) {
         Rcpp::NumericMatrix braw(binary_raw.get());
         if (braw.ncol() != P) stop("binary_raw must have one column per phenotype");
