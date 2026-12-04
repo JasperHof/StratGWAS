@@ -197,6 +197,9 @@ sparrow <- function(filename, pheno, out_file,
   n <- nrow(Y)
   if (n < 100) stop("Only ", n, " individuals left after matching -- check the IDs")
 
+  # raw values for quantitative co-heritability runs with 0/1 columns (mixed pairs, patch23)
+  Yraw <- if (coher && !binary) Y else NULL
+
   # ---- binary phenotypes: 0/1 coding, keep the raw values -----------------------
   B <- NULL
   if (binary) {
@@ -251,6 +254,17 @@ sparrow <- function(filename, pheno, out_file,
       binary_pi[obs, t] <- fit$fitted.values
     }
     rownames(binary_raw) <- rownames(binary_pi) <- ids
+  }
+  # quantitative co-heritability: columns that are 0/1 (or 1/2) are passed raw; pairs of a 0/1 and a quantitative
+  # trait then get the exact Bernoulli test in the direction with the 0/1 trait random (SPARROW_COHER_MIXED=0: off)
+  if (coher && !binary && !identical(Sys.getenv("SPARROW_COHER_MIXED"), "0")) {
+    isb <- apply(Yraw, 2, function(v) { u <- unique(v[!is.na(v)]); length(u) == 2 && (all(u %in% c(0, 1)) || all(u %in% c(1, 2))) })
+    if (any(isb) && !all(isb)) {
+      binary_raw <- matrix(-1, n, P)
+      for (t in which(isb)) { v <- Yraw[, t]; if (all(v[!is.na(v)] %in% c(1, 2))) v <- v - 1; v[is.na(v)] <- 0; binary_raw[, t] <- v }
+      rownames(binary_raw) <- ids
+      message("Co-heritability: ", sum(isb), " of ", P, " traits are 0/1 (", paste(traits[isb], collapse = " "), "): exact Bernoulli test for their pairs with quantitative traits")
+    }
   }
 
   # ---- variant categories -------------------------------------------------------
