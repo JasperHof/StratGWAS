@@ -2033,6 +2033,18 @@ static bool g_coher_bin_cross = false;
 // and its variance, sum_i (delta h_i)^2 Delta_i^2 p_i (1 - p_i) + (delta delta1 mean_i[Delta_i p_i (1 - p_i)])^2 tr(A_c^2),
 // is added to the null as a Gaussian term. No estimate of the fixed trait's effects enters the mean.
 static bool g_coher_bin_marg = true;
+// QUANTITATIVE co-heritability (binary = FALSE): TWO-DIRECTION test with the marginal null (default;
+// SPARROW_COHER_Q_TWO=0: the previous conditional REML-GLS / fast test, conditional on the first trait only, with a
+// random-effects term for the second trait's heritability in the tested component). For direction d (fixed trait a,
+// random trait b, h = A_c y_a): Q = h'y_b has marginal null mean 0 (the estimator is unbiased) and variance
+//   V_d = h' Sigma_b h + e_ab^2 tr(A_c^2),
+// Sigma_b = covariance of trait b with its tested component set to 0 (all other components and the environment as
+// estimated), e_ab = environmental covariance of the two traits. The first term is exact given y_a (it contains trait
+// a's realised signal at the component, however strong); the second is the variance of the environment shared with
+// trait a, which is NOT conditioned on (conditioning on y_a would treat trait a's genetic part as environment, the
+// heritable-covariate bias). z_d = Q / sqrt(V_d); reported p = max(p_1, p_2), valid when at most one trait is
+// heritable at the component, whichever it is (strong sparse effects of the other trait no longer leak into the test).
+static bool g_coher_q_two = true;
 // Logistic regression y ~ Xd (first column = intercept) with observation weights wt (Newton-Raphson with step
 // halving, converged on the relative change of the deviance; as the pair fit in build_pheno_stats). Returns
 // false on numerical failure; mu = fitted probabilities (last iterate if not converged, e.g. separation).
@@ -3877,6 +3889,21 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                         const std::pair<double, int> pl = lead_test(c, js, t1, t2, true);
                         if (std::isfinite(pl.first)) { cr.p_spa[c][pi] = pl.first; cr.spa_used[c][pi] = 8; continue; }
                     }
+                }
+                if (g_coher_q_two) {
+                    // TWO-DIRECTION test with the marginal null (see g_coher_q_two). Direction 1 conditions on t1
+                    // (b, r1: its coordinates; t2p: trait 2's covariance without component c), direction 2 on t2.
+                    const double tra2 = std::max(Tinv(c, c), 0.0);
+                    const double V1 = b.dot(t2p.P0 * b) + ec * ec * r1 * e2 + e12 * e12 * tra2;
+                    prep_trait(t2);
+                    const Eigen::VectorXd b2 = Acat[c] * acache[t2];
+                    const T2& t1p = get_t2(c, t1);
+                    const double V2 = b2.dot(t1p.P0 * b2) + ec * ec * rcache[t2] * t1p.e2 + e12 * e12 * tra2;
+                    if (V1 > 0.0 && V2 > 0.0 && std::isfinite(V1) && std::isfinite(V2) && std::isfinite(Q)) {
+                        const double pa = std::erfc(std::abs(Q) / std::sqrt(2.0 * V1)), pb = std::erfc(std::abs(Q) / std::sqrt(2.0 * V2));
+                        cr.p_spa[c][pi] = std::min(1.0, std::max(pa, pb)); cr.spa_used[c][pi] = 11;
+                    } else { cr.p_spa[c][pi] = NA_REAL; cr.spa_used[c][pi] = -1; }
+                    continue;
                 }
                 if (K > KREML && v0ok) {          // large blocks: fast test first (needs V0 > 0)
                     const double sd0 = std::sqrt(2.0 * t2p.tau0);
@@ -5794,6 +5821,8 @@ Rcpp::List stratgwas_run(const std::string& filename,
     if (const char* e = std::getenv("SPARROW_COHER_BIN_TWO")) g_coher_bin_two = std::atoi(e) != 0;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_CROSS")) g_coher_bin_cross = std::atoi(e) != 0;
     g_coher_bin_marg = true;
+    g_coher_q_two = true;
+    if (const char* e = std::getenv("SPARROW_COHER_Q_TWO")) g_coher_q_two = std::atoi(e) != 0;
     if (const char* e = std::getenv("SPARROW_COHER_BIN_MARG")) g_coher_bin_marg = std::atoi(e) != 0;
     g_coher_bin_re = true;                      // diagnostics: SPARROW_COHER_BIN_RE=0 drops the random-effects term
     if (const char* e = std::getenv("SPARROW_COHER_BIN_RE")) g_coher_bin_re = std::atoi(e) != 0;
@@ -5801,6 +5830,10 @@ Rcpp::List stratgwas_run(const std::string& filename,
         Rcout << "Binary co-heritability: " << (g_coher_bin_screen > 0.0
                   ? "linear (Gaussian) screen; exact saddlepoint + lattice for tests with p < " + std::to_string(g_coher_bin_screen) + " (others: spa_used = 10)"
                   : "exact saddlepoint + lattice for every test") << "\n";
+    if (coher && !binary && SPA)
+        Rcout << "Co-heritability null: " << (g_coher_q_two
+                  ? "TWO-DIRECTION test with the marginal null (max p of the tests given either trait; spa_used 11)"
+                  : "conditional on the first trait, REML-GLS / fast test with a random-effects term (spa_used 6/7/8)") << "\n";
     if (coher && binary && SPA)
         Rcout << "Binary co-heritability null: " << (g_coher_bin_two
                   ? std::string("TWO-DIRECTION test (max p of the exact tests conditional on either trait") + (g_coher_bin_cross ? ", with cross term" : ", no cross term") + "; no random-effects term" + (g_coher_bin_marg ? "; MARGINAL null mean: the fixed trait's own quadratic form is not subtracted, its variance is added" : "; conditional null mean (patch20)") + ")"
