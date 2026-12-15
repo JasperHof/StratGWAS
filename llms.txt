@@ -103,9 +103,11 @@ gencov <- compute_gencov(strata, filename, nr_blocks = 1000, outfile)
 trans <- transform(strata, gencov, outfile)
 
 # Step 4: Run GWAS
-results <- linear(trans, filename, outfile, nr_blocks = 1000, cov = cov)
+linear(trans, filename, outfile, nr_blocks = 1000, cov = cov)
 
-head(results$results)
+# Read GWAS results
+results <- read.table(paste0(outfile, ".assoc"), header = TRUE)
+head(results)
 ```
 
 ------------------------------------------------------------------------
@@ -116,20 +118,71 @@ The workflow produces several files using the provided output prefix:
 
 ### From `compute_gencov()`
 
-- `<outfile>.strata` – Multi-phenotype file for all strata
-- `<outfile>.pheno1-K` – GWAS results per stratum
-- `<outfile>.ldscores` – LD scores
-- `<outfile>.hers` – SNP heritabilities of strata
+- `<outfile>.strata` – Multi-phenotype file for all analysed phenotypes
+- `<outfile>.strata_info` – Key linking each label to its stratification
+  variable, subgroup, sample size and number of cases
+- `<outfile>.<label>.assoc` – GWAS results for each analysed phenotype
+- `<outfile>.ldscores` – LD scores (if not provided by the user)
+- `<outfile>.hers` – SNP heritabilities on observed and liability scale
 - `<outfile>.gencov` – Genetic covariance matrix
 - `<outfile>.gencor` – Genetic correlation matrix
+- `<outfile>.cohers` – Heritabilities and genetic covariances with
+  standard errors
+- `<outfile>_<variable>.cochran` – Cochran’s Q statistics per SNP, for
+  each stratification variable
+
+The analysed phenotypes are labelled as follows:
+
+| Label | Phenotype |
+|----|----|
+| `casecontrol` | Case-control phenotype |
+| `continuous_j_k` | Subgroup `k` (quantile) of continuous stratification variable `j` |
+| `categorical_j_k` | Subgroup `k` (category) of categorical stratification variable `j` |
+| `continuous_j` | Continuous stratification variable `j` itself (used for the inflation criterion) |
+
+For example, one continuous stratification variable with five subgroups
+and one categorical stratification variable with three categories
+results in ten sets of summary statistics. The same labels are used for
+the rows and columns of the `.hers`, `.gencov` and `.gencor` files
+(where the case-control phenotype is labelled `pheno`) and for the rows
+of the `.weights` file. All summary statistics are computed using linear
+regression.
 
 ### From `transform()`
 
-- `<outfile>.transformation` – Transformed phenotype file
+- `<outfile>.weights` – StratGWAS weights per subgroup
+- `<outfile>.transformed` – Transformed phenotype file
 
 ### From `linear()`
 
 - `<outfile>.assoc` – Final GWAS results
+
+Besides the results for the transformed phenotype, `<outfile>.assoc`
+contains:
+
+| Column | Description |
+|----|----|
+| `BETA_CaseControl` | Effect size from case-control GWAS |
+| `P_CaseControl` | P value from case-control GWAS |
+| `Pass_CaseControl` | `TRUE` if `P_CaseControl` is below the threshold `p_cc` (default: 1e-5) |
+| `P_Het_<variable>` | P value of Cochran’s Q test for each stratification variable |
+
+------------------------------------------------------------------------
+
+## Screening for False Positives
+
+If a stratification variable has imperfect genetic correlation with the
+binary trait, StratGWAS can produce false positives. We recommend to:
+
+- Only use transformed phenotypes with inflation criterion below 0.01
+  (reported by [`transform()`](reference/transform.md) and
+  [`linear()`](reference/linear.md)).
+- Only consider SNPs significant in StratGWAS as associated with the
+  binary trait if they reach P \< 1e-5 in case-control GWAS
+  (`Pass_CaseControl = TRUE`). The threshold can be changed using the
+  `p_cc` argument of [`linear()`](reference/linear.md).
+- Inspect the Cochran’s Q p values (`P_Het_<variable>`), which indicate
+  heterogeneous SNP effects across subgroups.
 
 ------------------------------------------------------------------------
 

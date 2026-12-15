@@ -11,7 +11,7 @@ This is the fourth and final step in the StratGWAS workflow."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">StratGWAS</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">0.1.0</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">0.2.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -44,7 +44,15 @@ This is the fourth and final step in the StratGWAS workflow.</p>
 
     <div class="section level2">
     <h2 id="ref-usage">Usage<a class="anchor" aria-label="anchor" href="#ref-usage"></a></h2>
-    <div class="sourceCode"><pre class="sourceCode r"><code><span><span class="fu">linear</span><span class="op">(</span><span class="va">trans</span>, <span class="va">filename</span>, <span class="va">outfile</span>, nr_blocks <span class="op">=</span> <span class="fl">1000</span>, cov <span class="op">=</span> <span class="cn">NULL</span>, alpha <span class="op">=</span> <span class="op">-</span><span class="fl">0.25</span><span class="op">)</span></span></code></pre></div>
+    <div class="sourceCode"><pre class="sourceCode r"><code><span><span class="fu">linear</span><span class="op">(</span></span>
+<span>  <span class="va">trans</span>,</span>
+<span>  <span class="va">filename</span>,</span>
+<span>  <span class="va">outfile</span>,</span>
+<span>  nr_blocks <span class="op">=</span> <span class="fl">1000</span>,</span>
+<span>  cov <span class="op">=</span> <span class="cn">NULL</span>,</span>
+<span>  alpha <span class="op">=</span> <span class="op">-</span><span class="fl">0.25</span>,</span>
+<span>  p_cc <span class="op">=</span> <span class="fl">1e-05</span></span>
+<span><span class="op">)</span></span></code></pre></div>
     </div>
 
     <div class="section level2">
@@ -79,10 +87,18 @@ before GWAS analysis.</p></dd>
 <dd><p>Selection parameter for the dependency of SNP heritability on MAF, used for the
 global inflation criterion (default: -0.25)</p></dd>
 
+
+<dt id="arg-p-cc">p_cc<a class="anchor" aria-label="anchor" href="#arg-p-cc"></a></dt>
+<dd><p>Case-control p-value threshold used to flag potential false positives
+(default: 1e-5). SNPs significant for the transformed phenotype with case-control
+P &gt;= p_cc have Pass_CaseControl = FALSE and should not be reported as associations.</p></dd>
+
 </dl></div>
     <div class="section level2">
     <h2 id="value">Value<a class="anchor" aria-label="anchor" href="#value"></a></h2>
-    <p>GWAS results are written to <outfile>.assoc</outfile></p>
+    <p>GWAS results are written to <outfile>.assoc, including case-control GWAS
+results (BETA_CaseControl, P_CaseControl), a Pass_CaseControl indicator
+(P_CaseControl &lt; p_cc), and Cochran's Q heterogeneity p-values (P_Het_<variable>)</variable></outfile></p>
     </div>
 
     <div class="section level2">

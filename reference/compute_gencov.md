@@ -95,6 +95,15 @@ Returns a list containing:
 
   Detailed stratification information from input
 
+Summary statistics are written to ..assoc for the case-control phenotype
+(label "casecontrol"), each subgroup (e.g. "continuous_1_3" for the
+third quantile of the first continuous variable, "categorical_1_2" for
+the second category of the first categorical variable), and each
+continuous stratification variable itself (e.g. "continuous_1"). All are
+computed using linear regression. The file .strata_info links each label
+to the stratification variable, subgroup, sample size and number of
+cases.
+
 ## Examples
 
 ``` r

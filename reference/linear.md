@@ -7,7 +7,15 @@ analysis. This is the fourth and final step in the StratGWAS workflow.
 ## Usage
 
 ``` r
-linear(trans, filename, outfile, nr_blocks = 1000, cov = NULL, alpha = -0.25)
+linear(
+  trans,
+  filename,
+  outfile,
+  nr_blocks = 1000,
+  cov = NULL,
+  alpha = -0.25,
+  p_cc = 1e-05
+)
 ```
 
 ## Arguments
@@ -41,9 +49,19 @@ linear(trans, filename, outfile, nr_blocks = 1000, cov = NULL, alpha = -0.25)
   Selection parameter for the dependency of SNP heritability on MAF,
   used for the global inflation criterion (default: -0.25)
 
+- p_cc:
+
+  Case-control p-value threshold used to flag potential false positives
+  (default: 1e-5). SNPs significant for the transformed phenotype with
+  case-control P \>= p_cc have Pass_CaseControl = FALSE and should not
+  be reported as associations.
+
 ## Value
 
-GWAS results are written to .assoc
+GWAS results are written to .assoc, including case-control GWAS results
+(BETA_CaseControl, P_CaseControl), a Pass_CaseControl indicator
+(P_CaseControl \< p_cc), and Cochran's Q heterogeneity p-values
+(P_Het\_)
 
 ## Examples
 

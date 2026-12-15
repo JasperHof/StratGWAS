@@ -9,7 +9,7 @@ SumHer. This is the second step in the StratGWAS workflow."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">StratGWAS</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">0.1.0</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">0.2.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -121,7 +121,15 @@ in strata$multi</p></dd>
 <dt>strat_details</dt>
 <dd><p>Detailed stratification information from input</p></dd>
 
-</dl></div>
+
+</dl><p>Summary statistics are written to <outfile>.<label>.assoc for the case-control
+phenotype (label "casecontrol"), each subgroup (e.g. "continuous_1_3" for the third
+quantile of the first continuous variable, "categorical_1_2" for the second category
+of the first categorical variable), and each continuous stratification variable
+itself (e.g. "continuous_1"). All are computed using linear regression. The file
+<outfile>.strata_info links each label to the stratification variable, subgroup,
+sample size and number of cases.</outfile></label></outfile></p>
+    </div>
 
     <div class="section level2">
     <h2 id="ref-examples">Examples<a class="anchor" aria-label="anchor" href="#ref-examples"></a></h2>

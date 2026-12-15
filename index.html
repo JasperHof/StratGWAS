@@ -21,7 +21,7 @@
 
     <a class="navbar-brand me-2" href="index.html">StratGWAS</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">0.1.0</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">0.2.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -138,9 +138,11 @@
 <span><span class="va">trans</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/transform.html">transform</a></span><span class="op">(</span><span class="va">strata</span>, <span class="va">gencov</span>, <span class="va">outfile</span><span class="op">)</span></span>
 <span></span>
 <span><span class="co"># Step 4: Run GWAS</span></span>
-<span><span class="va">results</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/linear.html">linear</a></span><span class="op">(</span><span class="va">trans</span>, <span class="va">filename</span>, <span class="va">outfile</span>, nr_blocks <span class="op">=</span> <span class="fl">1000</span>, cov <span class="op">=</span> <span class="va">cov</span><span class="op">)</span></span>
+<span><span class="fu"><a href="reference/linear.html">linear</a></span><span class="op">(</span><span class="va">trans</span>, <span class="va">filename</span>, <span class="va">outfile</span>, nr_blocks <span class="op">=</span> <span class="fl">1000</span>, cov <span class="op">=</span> <span class="va">cov</span><span class="op">)</span></span>
 <span></span>
-<span><span class="fu"><a href="https://rdrr.io/r/utils/head.html" class="external-link">head</a></span><span class="op">(</span><span class="va">results</span><span class="op">$</span><span class="va">results</span><span class="op">)</span></span></code></pre></div>
+<span><span class="co"># Read GWAS results</span></span>
+<span><span class="va">results</span> <span class="op">&lt;-</span> <span class="fu"><a href="https://rdrr.io/r/utils/read.table.html" class="external-link">read.table</a></span><span class="op">(</span><span class="fu"><a href="https://rdrr.io/r/base/paste.html" class="external-link">paste0</a></span><span class="op">(</span><span class="va">outfile</span>, <span class="st">".assoc"</span><span class="op">)</span>, header <span class="op">=</span> <span class="cn">TRUE</span><span class="op">)</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/utils/head.html" class="external-link">head</a></span><span class="op">(</span><span class="va">results</span><span class="op">)</span></span></code></pre></div>
 <hr>
 </div>
 <div class="section level2">
@@ -153,18 +155,56 @@
 </h3>
 <ul>
 <li>
-<code>&lt;outfile&gt;.strata</code> – Multi-phenotype file for all strata</li>
+<code>&lt;outfile&gt;.strata</code> – Multi-phenotype file for all analysed phenotypes</li>
 <li>
-<code>&lt;outfile&gt;.pheno1-K</code> – GWAS results per stratum</li>
+<code>&lt;outfile&gt;.strata_info</code> – Key linking each label to its stratification variable, subgroup, sample size and number of cases</li>
 <li>
-<code>&lt;outfile&gt;.ldscores</code> – LD scores</li>
+<code>&lt;outfile&gt;.&lt;label&gt;.assoc</code> – GWAS results for each analysed phenotype</li>
 <li>
-<code>&lt;outfile&gt;.hers</code> – SNP heritabilities of strata</li>
+<code>&lt;outfile&gt;.ldscores</code> – LD scores (if not provided by the user)</li>
+<li>
+<code>&lt;outfile&gt;.hers</code> – SNP heritabilities on observed and liability scale</li>
 <li>
 <code>&lt;outfile&gt;.gencov</code> – Genetic covariance matrix</li>
 <li>
 <code>&lt;outfile&gt;.gencor</code> – Genetic correlation matrix</li>
+<li>
+<code>&lt;outfile&gt;.cohers</code> – Heritabilities and genetic covariances with standard errors</li>
+<li>
+<code>&lt;outfile&gt;_&lt;variable&gt;.cochran</code> – Cochran’s Q statistics per SNP, for each stratification variable</li>
 </ul>
+<p>The analysed phenotypes are labelled as follows:</p>
+<table class="table">
+<colgroup>
+<col width="20%">
+<col width="79%">
+</colgroup>
+<thead><tr>
+<th>Label</th>
+<th>Phenotype</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>casecontrol</code></td>
+<td>Case-control phenotype</td>
+</tr>
+<tr>
+<td><code>continuous_j_k</code></td>
+<td>Subgroup <code>k</code> (quantile) of continuous stratification variable <code>j</code>
+</td>
+</tr>
+<tr>
+<td><code>categorical_j_k</code></td>
+<td>Subgroup <code>k</code> (category) of categorical stratification variable <code>j</code>
+</td>
+</tr>
+<tr>
+<td><code>continuous_j</code></td>
+<td>Continuous stratification variable <code>j</code> itself (used for the inflation criterion)</td>
+</tr>
+</tbody>
+</table>
+<p>For example, one continuous stratification variable with five subgroups and one categorical stratification variable with three categories results in ten sets of summary statistics. The same labels are used for the rows and columns of the <code>.hers</code>, <code>.gencov</code> and <code>.gencor</code> files (where the case-control phenotype is labelled <code>pheno</code>) and for the rows of the <code>.weights</code> file. All summary statistics are computed using linear regression.</p>
 </div>
 <div class="section level3">
 <h3 id="from-transform">From <code>transform()</code>
@@ -172,7 +212,9 @@
 </h3>
 <ul>
 <li>
-<code>&lt;outfile&gt;.transformation</code> – Transformed phenotype file</li>
+<code>&lt;outfile&gt;.weights</code> – StratGWAS weights per subgroup</li>
+<li>
+<code>&lt;outfile&gt;.transformed</code> – Transformed phenotype file</li>
 </ul>
 </div>
 <div class="section level3">
@@ -183,8 +225,49 @@
 <li>
 <code>&lt;outfile&gt;.assoc</code> – Final GWAS results</li>
 </ul>
+<p>Besides the results for the transformed phenotype, <code>&lt;outfile&gt;.assoc</code> contains:</p>
+<table class="table">
+<colgroup>
+<col width="21%">
+<col width="78%">
+</colgroup>
+<thead><tr>
+<th>Column</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>BETA_CaseControl</code></td>
+<td>Effect size from case-control GWAS</td>
+</tr>
+<tr>
+<td><code>P_CaseControl</code></td>
+<td>P value from case-control GWAS</td>
+</tr>
+<tr>
+<td><code>Pass_CaseControl</code></td>
+<td>
+<code>TRUE</code> if <code>P_CaseControl</code> is below the threshold <code>p_cc</code> (default: 1e-5)</td>
+</tr>
+<tr>
+<td><code>P_Het_&lt;variable&gt;</code></td>
+<td>P value of Cochran’s Q test for each stratification variable</td>
+</tr>
+</tbody>
+</table>
 <hr>
 </div>
+</div>
+<div class="section level2">
+<h2 id="screening-for-false-positives">Screening for False Positives<a class="anchor" aria-label="anchor" href="#screening-for-false-positives"></a>
+</h2>
+<p>If a stratification variable has imperfect genetic correlation with the binary trait, StratGWAS can produce false positives. We recommend to:</p>
+<ul>
+<li>Only use transformed phenotypes with inflation criterion below 0.01 (reported by <code><a href="reference/transform.html">transform()</a></code> and <code><a href="reference/linear.html">linear()</a></code>).</li>
+<li>Only consider SNPs significant in StratGWAS as associated with the binary trait if they reach P &lt; 1e-5 in case-control GWAS (<code>Pass_CaseControl = TRUE</code>). The threshold can be changed using the <code>p_cc</code> argument of <code><a href="reference/linear.html">linear()</a></code>.</li>
+<li>Inspect the Cochran’s Q p values (<code>P_Het_&lt;variable&gt;</code>), which indicate heterogeneous SNP effects across subgroups.</li>
+</ul>
+<hr>
 </div>
 <div class="section level2">
 <h2 id="performance-notes">Performance Notes<a class="anchor" aria-label="anchor" href="#performance-notes"></a>
