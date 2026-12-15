@@ -28,6 +28,14 @@
 #'   \item{var_names}{Names of variables/strata}
 #'   \item{strat_details}{Detailed stratification information from input}
 #'
+#'   Summary statistics are written to <outfile>.<label>.assoc for the case-control
+#'   phenotype (label "casecontrol"), each subgroup (e.g. "continuous_1_3" for the third
+#'   quantile of the first continuous variable, "categorical_1_2" for the second category
+#'   of the first categorical variable), and each continuous stratification variable
+#'   itself (e.g. "continuous_1"). All are computed using linear regression. The file
+#'   <outfile>.strata_info links each label to the stratification variable, subgroup,
+#'   sample size and number of cases.
+#'
 #' @examples
 #' \dontrun{
 #' # Basic usage
@@ -137,19 +145,38 @@ compute_gencov <- function(strata, filename, nr_blocks = 1000, outfile,
   write.table(multi_pheno_out, paste0(outfile, ".strata"),
               quote = FALSE, row.names = FALSE, col.names = FALSE)
 
+  # Labels for output files (as in .gencov, except the case-control phenotype)
+  labels <- colnames(multi)
+  labels[1] <- "casecontrol"
+  colnames(multi_matched) <- labels
+
+  # Key linking output files to stratification variables and subgroups
+  info <- data.frame(Label = labels, File = paste0(outfile, ".", labels, ".assoc"),
+                     Variable = NA, Stratum = NA, N = colSums(!is.na(multi_matched_raw)),
+                     N_cases = colSums(multi_matched_raw == 1, na.rm = TRUE))
+  for (k in seq_along(strata$strat_details)) {
+    pre <- paste0(strata$strat_details[[k]]$type, "_", strata$strat_details[[k]]$var_index)
+    info$Variable[labels == pre | startsWith(labels, paste0(pre, "_"))] <- strata$var_info[k, 1]
+    info$N_cases[labels == pre] <- NA    # continuous stratification variable itself
+    K_k <- strata$strat_details[[k]]$K
+    info$Stratum[match(paste0(pre, "_", 1:K_k), labels)] <- if (strata$strat_details[[k]]$type == "categorical")
+      as.character(strata$strat_details[[k]]$categories) else paste0("quantile ", 1:K_k, "/", K_k)
+  }
+  info$Variable[1] <- "case-control phenotype"
+  write.table(info, paste0(outfile, ".strata_info"), quote = FALSE, row.names = FALSE, sep = "\t")
+
   # Perform linear regression on all phenotypes
   if (is.null(ss_list)) {
     cat("\n")
     linear_gwas_parallel(filename, multi_matched, nr_blocks, outfile)
     cat("\n")
-    cat(sprintf("Case-control summary statistics written to %s \n", 
-                paste0(outfile, ".pheno1")))
+    cat(sprintf("Summary statistics written to %s.<label>.assoc (see %s.strata_info)\n", outfile, outfile))
 
     # Read in linear regression results
     ss_list <- vector("list", K_tot)
     for (k in 1:K_tot) {
-      cat(sprintf("Reading summary statistics of stratum %d \n", k))
-      ss_list[[k]] <- read.table(paste0(outfile, ".pheno", k), header = TRUE)
+      cat(sprintf("Reading summary statistics of %s \n", labels[k]))
+      ss_list[[k]] <- read.table(paste0(outfile, ".", labels[k], ".assoc"), header = TRUE)
     }
   }
 

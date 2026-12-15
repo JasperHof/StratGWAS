@@ -4,7 +4,15 @@
 \alias{linear}
 \title{Linear regression GWAS on transformed phenotype}
 \usage{
-linear(trans, filename, outfile, nr_blocks = 1000, cov = NULL, alpha = -0.25)
+linear(
+  trans,
+  filename,
+  outfile,
+  nr_blocks = 1000,
+  cov = NULL,
+  alpha = -0.25,
+  p_cc = 1e-05
+)
 }
 \arguments{
 \item{trans}{Object returned from \code{\link{transform}}, containing the
@@ -23,9 +31,15 @@ before GWAS analysis.}
 
 \item{alpha}{Selection parameter for the dependency of SNP heritability on MAF, used for the
 global inflation criterion (default: -0.25)}
+
+\item{p_cc}{Case-control p-value threshold used to flag potential false positives
+(default: 1e-5). SNPs significant for the transformed phenotype with case-control
+P >= p_cc have Pass_CaseControl = FALSE and should not be reported as associations.}
 }
 \value{
-GWAS results are written to \if{html}{\out{<outfile>}}.assoc
+GWAS results are written to \if{html}{\out{<outfile>}}.assoc, including case-control GWAS
+results (BETA_CaseControl, P_CaseControl), a Pass_CaseControl indicator
+(P_CaseControl < p_cc), and Cochran's Q heterogeneity p-values (P_Het_\if{html}{\out{<variable>}})
 }
 \description{
 Perform genome-wide association analysis using the transformed phenotype.

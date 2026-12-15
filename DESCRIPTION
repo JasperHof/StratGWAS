@@ -1,6 +1,6 @@
 Package: StratGWAS
 Title: Stratified Genome-Wide Association Analysis for Binary Traits
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: person("Jasper", "Hof", email = "jasper.hof@qgg.au.dk", role = c("aut","cre"))
 Description: Performs a stratified genome-wide association study (GWAS) of a 
     binary trait by leveraging clinical heterogeneity among cases. Cases are 

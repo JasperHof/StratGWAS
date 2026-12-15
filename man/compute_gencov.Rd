@@ -49,6 +49,14 @@ Returns a list containing:
 \item{hers}{Vector of SNP heritabilities for each stratum}
 \item{var_names}{Names of variables/strata}
 \item{strat_details}{Detailed stratification information from input}
+
+Summary statistics are written to \if{html}{\out{<outfile>}}.\if{html}{\out{<label>}}.assoc for the case-control
+phenotype (label "casecontrol"), each subgroup (e.g. "continuous_1_3" for the third
+quantile of the first continuous variable, "categorical_1_2" for the second category
+of the first categorical variable), and each continuous stratification variable
+itself (e.g. "continuous_1"). All are computed using linear regression. The file
+\if{html}{\out{<outfile>}}.strata_info links each label to the stratification variable, subgroup,
+sample size and number of cases.
 }
 \description{
 Compute genetic covariances and correlations between case strata using

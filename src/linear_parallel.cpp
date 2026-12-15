@@ -212,6 +212,13 @@ Rcpp::NumericMatrix linear_gwas_parallel(const std::string& filename, const SEXP
     CharacterVector pheno_ids = rownames(pheno);
     int n_pheno = pheno.cols();
 
+    // Phenotype names for output files (pheno1, pheno2, ... if the matrix has no column names)
+    SEXP cn = colnames(pheno);
+    bool has_names = !Rf_isNull(cn) && Rf_length(cn) == n_pheno;
+    std::vector<std::string> pheno_names(n_pheno);
+    for (int i = 0; i < n_pheno; ++i)
+        pheno_names[i] = has_names ? as<std::string>(STRING_ELT(cn, i)) : "pheno" + std::to_string(i + 1);
+
     // Match phenotype ids to genotype ids
     IntegerVector match_idx = match(geno_iid, pheno_ids);
 
@@ -244,7 +251,7 @@ Rcpp::NumericMatrix linear_gwas_parallel(const std::string& filename, const SEXP
     // Open output files for each phenotype and write header
     std::vector<std::ofstream> out_files(n_pheno);
     for(int i = 0; i < n_pheno; ++i) {
-        std::string fname = out_file + ".pheno" + std::to_string(i+1);
+        std::string fname = out_file + "." + pheno_names[i] + ".assoc";
         out_files[i].open(fname, std::ios::out);
         out_files[i] << "Chromosome\tPredictor\tBasepair\tA1\tA2\tBETA\tSE\tChisq\tP\tN\tMAF\tMiss\n";
     }
