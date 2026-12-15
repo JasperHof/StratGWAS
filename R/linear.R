@@ -19,8 +19,13 @@
 #'
 #' @param alpha Selection parameter for the dependency of SNP heritability on MAF, used for the
 #'   global inflation criterion (default: -0.25)
+#' @param p_cc Case-control p-value threshold used to flag potential false positives
+#'   (default: 1e-5). SNPs significant for the transformed phenotype with case-control
+#'   P >= p_cc have Pass_CaseControl = FALSE and should not be reported as associations.
 #'
-#' @return GWAS results are written to <outfile>.assoc
+#' @return GWAS results are written to <outfile>.assoc, including case-control GWAS
+#'   results (BETA_CaseControl, P_CaseControl), a Pass_CaseControl indicator
+#'   (P_CaseControl < p_cc), and Cochran's Q heterogeneity p-values (P_Het_<variable>)
 #'
 #' @examples
 #' \dontrun{
@@ -46,7 +51,7 @@
 #'
 #' @export
 linear <- function(trans, filename, outfile, nr_blocks = 1000, cov = NULL,
-                   alpha = -0.25) {
+                   alpha = -0.25, p_cc = 1e-5) {
 
   # Extract transformed phenotype
   trans_pheno <- trans$transformed_pheno
@@ -119,7 +124,7 @@ linear <- function(trans, filename, outfile, nr_blocks = 1000, cov = NULL,
 
   # Now compute the global inflation criterion
   gwas_trans <- read.table(outfile_trans, header = TRUE)
-  gwas_casecontrol <- read.table(paste0(outfile, ".pheno1"), header = TRUE)
+  gwas_casecontrol <- read.table(paste0(outfile, ".casecontrol.assoc"), header = TRUE)
   ldscores <- read.table(paste0(outfile, ".ldscores"), header = TRUE)
 
   # Reduce to common first
@@ -131,4 +136,29 @@ linear <- function(trans, filename, outfile, nr_blocks = 1000, cov = NULL,
 
   global_infl <- sum_cov$h2_2 * (1 - sum_cov$rg^2)
   cat("Global inflation criterion is", global_infl, ".\n")
+
+  # Add case-control GWAS results and heterogeneity p values to output
+  gwas_trans <- read.table(outfile_trans, header = TRUE, stringsAsFactors = FALSE)
+  gwas_cc    <- read.table(paste0(outfile, ".casecontrol.assoc"), header = TRUE, stringsAsFactors = FALSE)
+
+  idx_cc <- match(gwas_trans$Predictor, gwas_cc$Predictor)
+  gwas_trans$BETA_CaseControl <- gwas_cc$BETA[idx_cc]
+  gwas_trans$P_CaseControl    <- gwas_cc$P[idx_cc]
+  gwas_trans$Pass_CaseControl <- gwas_trans$P_CaseControl < p_cc   # NA if SNP absent in case-control GWAS
+
+  cochran_files <- list.files(dirname(outfile), full.names = TRUE,
+                              pattern = paste0("^", basename(outfile), "_.*\\.cochran$"))
+  for (f in cochran_files) {
+    het <- read.table(f, header = TRUE, stringsAsFactors = FALSE)
+    var_name <- sub("\\.cochran$", "", sub(paste0("^", basename(outfile), "_"), "", basename(f)))
+    gwas_trans[[paste0("P_Het_", var_name)]] <- het$P_het[match(gwas_trans$Predictor, het$snp)]
+  }
+
+  write.table(gwas_trans, outfile_trans, quote = FALSE, row.names = FALSE, sep = "\t")
+
+  # Summarise genome-wide significant SNPs that fail the case-control check
+  gws <- which(gwas_trans$P < 5e-8)
+  n_fail <- sum(!gwas_trans$Pass_CaseControl[gws], na.rm = TRUE)
+  cat(sprintf("%d SNPs reach P < 5e-8 for the transformed phenotype; %d of these have case-control P >= %g (Pass_CaseControl = FALSE) and should be considered potential false positives.\n",
+              length(gws), n_fail, p_cc))
 }

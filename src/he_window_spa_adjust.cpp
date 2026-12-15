@@ -2471,6 +2471,7 @@ struct ChunkResultA {
     std::vector<int> cat_m, cat_id;
     std::vector<double> cat_w;
     std::vector< std::vector<double> > vg, se_vg, h2, p_spa;   // [cat][trait or pair]
+    std::vector< std::vector<double> > se_mod, se_fix;          // [cat][trait]: model-based SEs of vg (univariate only)
     std::vector< std::vector<int> > spa_used;
     std::vector<double> vg_flank, vg_env;                       // per trait/pair
     std::vector< std::vector<double> > vg_t1, vg_t2;            // coher only
@@ -2864,6 +2865,8 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
     cr.vg_env.assign(NO, NA_REAL);
     cr.vg.assign(A, std::vector<double>(NO, NA_REAL));
     cr.se_vg.assign(A, std::vector<double>(NO, NA_REAL));
+    cr.se_mod.assign(A, std::vector<double>(NO, NA_REAL));
+    cr.se_fix.assign(A, std::vector<double>(NO, NA_REAL));
     cr.h2.assign(A, std::vector<double>(NO, NA_REAL));
     cr.p_spa.assign(A, std::vector<double>(NO, NA_REAL));
     cr.spa_used.assign(A, std::vector<int>(NO, 0));
@@ -2879,6 +2882,23 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
     // distribution of vg well. The reported se_vg is instead the SE implied by
     // the estimate and its saddlepoint p-value, se = |vg| / z(p), so that
     // vg / se_vg reproduces the p-value exactly.
+    // MODEL-BASED STANDARD ERRORS (se_fixed and se_model, univariate only; extra output columns,
+    // se_vg is unchanged). se_vg describes the spread of the estimate under the null of the tested
+    // component. When the component is heritable, the estimate varies more: under the fitted
+    // model Var(vg_c) = 2 tr((A_c V)^2), V = sum_a s_a K_a + s_e I with all estimates plugged in
+    // (negative ones as 0), against 2 tr((A_c V_0)^2) with the tested component nulled (var0).
+    // With kap = s_c g_c and K_c = g_c W_c the difference is
+    //     4 kap tr(A V_0 A W_c)  +  2 kap^2 tr((A W_c)^2)
+    // (for independent variants 4 s_c s_e / n + 2 s_c^2 / m_c). The first term is the extra
+    // sampling noise of the estimate given the component's effects; the second is the variation
+    // of the component's realised genetic variance around s_c under the random-effects model.
+    //     se_fixed^2 = se_vg^2 + first term           (effects fixed: target = realised variance)
+    //     se_model^2 = se_vg^2 + both terms           (effects random: target = model parameter)
+    // Both equal se_vg when the estimate is not positive. Where se_vg is undefined (p ~ 1), the
+    // closed-form null variance vx_null replaces its square.
+    std::vector< std::vector<double> > vx_ext(A, std::vector<double>(NO, NA_REAL)),
+                                       vx_fix(A, std::vector<double>(NO, NA_REAL)),
+                                       vx_null(A, std::vector<double>(NO, NA_REAL));
     auto finish_se = [&]() {
         for (size_t c = 0; c < cr.vg.size(); ++c)
             for (size_t t = 0; t < cr.vg[c].size(); ++t)
@@ -2887,6 +2907,12 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
                 const double pp = cr.p_spa[c][t];
                 const double p2 = (one_sided && !coher && std::isfinite(pp)) ? std::min(1.0, 2.0 * std::min(pp, 1.0 - pp)) : pp;
                 cr.se_vg[c][t] = se_from_p(cr.vg[c][t], p2);
+                if (!coher && c < vx_ext.size() && t < vx_ext[c].size() && std::isfinite(vx_ext[c][t])) {
+                    const double se = cr.se_vg[c][t];
+                    const double v0 = std::isfinite(se) ? se * se : vx_null[c][t];
+                    if (std::isfinite(v0)) { cr.se_mod[c][t] = std::sqrt(v0 + vx_ext[c][t]);
+                                             cr.se_fix[c][t] = std::sqrt(v0 + vx_fix[c][t]); }
+                }
             }
     };
 
@@ -4303,6 +4329,27 @@ static void test_chunk_annot(const ChunkDataA& cd, ChunkGeom& gm,
             if (n_rep > 0) var0 += (double) n_rep * 2.0 * eig_rep * eig_rep;
             if (!(var0 > 0.0)) continue;
 
+            // model-based SEs (see finish_se): with the tested component at its estimate,
+            // S_1 = S_0 + kap W_c (kap = s_c g_c, W_c = L_c' L_c), and
+            // 2 tr((A S_1)^2) - 2 tr((A S_0)^2) = 4 kap tr(A S_0 A W_c) + 2 kap^2 tr((A W_c)^2)
+            {
+                double ext = 0.0, fix = 0.0;
+                const double kap = s0base[c] * g[c];
+                const int mc = off[c + 1] - off[c];
+                if (kap > 0.0 && mc > 0) {
+                    const Eigen::MatrixXd ALt = Amat * L.middleRows(off[c], mc).transpose();   // K x mc
+                    const Eigen::MatrixXd LN  = L.middleRows(off[c], mc) * N;                    // mc x K
+                    const Eigen::MatrixXd H   = L.middleRows(off[c], mc) * ALt;                  // mc x mc
+                    const double trNB = (LN.cwiseProduct(ALt.transpose())).sum();
+                    const double trBB = (H.cwiseProduct(H.transpose())).sum();
+                    fix = 4.0 * kap * trNB;
+                    if (!(fix > 0.0) || !std::isfinite(fix)) fix = 0.0;
+                    ext = fix + 2.0 * kap * kap * trBB;
+                    if (!(ext > fix) || !std::isfinite(ext)) ext = fix;
+                }
+                vx_ext[c][t] = ext; vx_fix[c][t] = fix; vx_null[c][t] = var0;
+            }
+
             // Every test goes to the saddlepoint (no Wald screen). The Wald p
             // from the closed-form variance is kept ONLY as the fallback for a
             // saddlepoint that fails (spa_used = 0).
@@ -5494,7 +5541,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
         for (size_t w = 0; w < rv[0].size(); ++w) {
             if (!okv[w]) continue;
             ChunkResultA& R = rv[0][w]; const ChunkResultA& Q = rv[1][w];
-            R.vg = Q.vg; R.h2 = Q.h2; R.se_vg = Q.se_vg;
+            R.vg = Q.vg; R.h2 = Q.h2; R.se_vg = Q.se_vg; R.se_mod = Q.se_mod; R.se_fix = Q.se_fix;
             R.vg_flank = Q.vg_flank; R.vg_env = Q.vg_env;
             R.vg_t1 = Q.vg_t1; R.vg_t2 = Q.vg_t2;
         }
@@ -5647,6 +5694,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
         f1 << "chr\tstart\tend\tcategory\tm_cat\tm_flank\tphenotype\tvg\tse_vg\th2\tvg_flank\tvg_env";
         if (pr.spa)   f1 << "\tp_spa\tspa_used" << alpha_hdr << acv_hdr << bur_hdr;
         if (pr.coher) f1 << "\tvg_t1\tvg_t2";
+        f1 << "\tse_fixed\tse_model";                        // last columns: model-based SEs of vg
         f1 << "\n";
         for (size_t k = 0; k < cj.size(); ++k) {
             if (!ok1[k]) continue; ++n1;
@@ -5661,6 +5709,8 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
                     if (pr.spa) { f1 << '\t'; wr(f1, R.p_spa[q][t]); f1 << '\t' << R.spa_used[q][t];
                                   wr_alpha(f1, R, q, t); wr_acv(f1, R, q, t); wr_bur(f1, R, q, t); }
                     if (pr.coher) { f1 << '\t'; wr(f1, R.vg_t1[q][t]); f1 << '\t'; wr(f1, R.vg_t2[q][t]); }
+                    f1 << '\t'; wr(f1, (q < R.se_fix.size() && (size_t) t < R.se_fix[q].size()) ? R.se_fix[q][t] : NA_REAL);
+                    f1 << '\t'; wr(f1, (q < R.se_mod.size() && (size_t) t < R.se_mod[q].size()) ? R.se_mod[q][t] : NA_REAL);
                     f1 << '\n';
                 }
             // burden-group rows
@@ -5670,6 +5720,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
                     f1 << R.chr << '\t' << R.start << '\t' << R.end << '\t' << g_bgrp_name[gi] << '\t' << R.grp_m[gi]
                        << '\t' << R.m_flank << '\t' << label(t) << "\tNA\tNA\tNA\tNA\tNA\t";
                     wr_grp(f1, R, gi, t);
+                    f1 << "\tNA\tNA";
                     f1 << '\n';
                 }
             }
@@ -5687,6 +5738,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
         f3 << "gene\tchr\tstart\tend\tblock\tn_blocks\tcategory\tm_cat\tphenotype\tvg\tse_vg\th2\tvg_env";
         if (pr.spa)        f3 << "\tp_spa\tspa_used" << alpha_hdr << acv_hdr << bur_hdr;
         if (pr.coher)      f3 << "\tvg_t1\tvg_t2";          // univariate estimates of both traits (for rg)
+        f3 << "\tse_fixed\tse_model";                        // last columns: model-based SEs of vg
         f3 << "\n";
         for (size_t gi = 0; gi < grec.size(); ++gi) {
             const GeneRec& R = grec[gi];
@@ -5715,6 +5767,8 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
                             pv.push_back(B.p_spa[q][t]); pw.push_back((double) B.cat_m[q]);
                         }
                         if (pr.coher) { f3 << '\t'; wr(f3, B.vg_t1[q][t]); f3 << '\t'; wr(f3, B.vg_t2[q][t]); }
+                        f3 << '\t'; wr(f3, (q < B.se_fix.size() && (size_t) t < B.se_fix[q].size()) ? B.se_fix[q][t] : NA_REAL);
+                        f3 << '\t'; wr(f3, (q < B.se_mod.size() && (size_t) t < B.se_mod[q].size()) ? B.se_mod[q][t] : NA_REAL);
                         f3 << '\n';
                     }
                     // burden-group rows (enter the gene ACAT like a category)
@@ -5724,6 +5778,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
                            << (int) (b - R.j0) + 1 << '\t' << nb << '\t'
                            << g_bgrp_name[gi] << '\t' << B.grp_m[gi] << '\t' << label(t) << "\tNA\tNA\tNA\tNA\t";
                         wr_grp(f3, B, gi, t);
+                        f3 << "\tNA\tNA";
                         f3 << '\n';
                         pv.push_back(B.p_grp[gi][t]); pw.push_back((double) B.grp_m[gi]);
                     }
@@ -5743,6 +5798,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
                         for (size_t k = 0; k < NALB; ++k) { f3 << '\t'; if (k < GB.pa[si][t].size()) wr(f3, GB.pa[si][t][k]); else f3 << "NA"; }
                     }
                     if (pr.coher) f3 << "\tNA\tNA";
+                    f3 << "\tNA\tNA";
                     f3 << '\n';
                     // weight m / n_blocks: together the gene-wide rows count as one more block
                     if (!std::isnan(GB.p[si][t])) { pv.push_back(GB.p[si][t]); pw.push_back((double) GB.m[si] / nb); }
@@ -5757,6 +5813,7 @@ static Rcpp::List run_all(ChunkContext& ctx, const ChunkParams& pr) {
                 if (acv) for (size_t k = 0; k < ctx.alphas.size() + 2; ++k) f3 << "\tNA";
                 if (bur) for (size_t k = 0; k < NALB + 1; ++k) f3 << "\tNA";
                 if (pr.coher) f3 << "\tNA\tNA";
+                f3 << "\tNA\tNA";
                 f3 << '\n';
             }
         }
