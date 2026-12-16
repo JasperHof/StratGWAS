@@ -170,7 +170,7 @@ res <- sparrow(filename       = file.path(dir, "data"),
 #> 5000 of 5000 individuals in `pheno` are in the .fam file
 #> Dropping 0 individuals with missing phenotypes
 #> SPARROW: 5000 individuals, 1 phenotype(s), 1 covariate df, alpha = -1, -0.5, 0
-#> StratGWAS C++ build: Dec 15 2026 14:46:23   (p-values: one-sided VC / two-sided coher, exact binary SPA + lattice, binary_pi, ACAT-V via KVIK, h2 without PRS, collapse_mac)
+#> StratGWAS C++ build: Dec 16 2026 07:07:53   (p-values: one-sided VC / two-sided coher, exact binary SPA + lattice, binary_pi, ACAT-V via KVIK, h2 without PRS, collapse_mac)
 #> Genotype file: 5000 individuals, 9071 SNPs
 #> Fast .bed reader calibrated for genotype (codes 0/1/2/3 -> 2/-1/1/0; verified on 3 extra blocks)
 #> Categories: pLoF=3098 missense=2935 synonymous=3038
@@ -201,9 +201,9 @@ res <- sparrow(filename       = file.path(dir, "data"),
 [pass1] 4/40  10%  elapsed 0s  eta 1s     
 [pass1] 8/40  20%  elapsed 0s  eta 1s     
 [pass1] 12/40  30%  elapsed 0s  eta 1s     
-[pass1] 16/40  40%  elapsed 0s  eta 0s     
+[pass1] 16/40  40%  elapsed 0s  eta 1s     
 [pass1] 20/40  50%  elapsed 0s  eta 0s     
-[pass1] 24/40  60%  elapsed 0s  eta 0s     
+[pass1] 24/40  60%  elapsed 1s  eta 0s     
 [pass1] 28/40  70%  elapsed 1s  eta 0s     
 [pass1] 32/40  80%  elapsed 1s  eta 0s     
 [pass1] 36/40  90%  elapsed 1s  eta 0s     
