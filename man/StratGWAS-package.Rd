@@ -159,7 +159,8 @@ linear(trans, filename, outfile, nr_blocks = 1000)
 #
 # From compute_gencov():
 #   <outfile>.strata      - Multi-phenotype file for all strata
-#   <outfile>.pheno1-K    - GWAS results for each stratum
+#   <outfile>.<label>.assoc - GWAS results for each analysed phenotype
+#   <outfile>.strata_info - Key linking each label to its stratification variable and subgroup
 #   <outfile>.ldscores    - LD scores
 #   <outfile>.hers        - SNP heritabilities
 #   <outfile>.gencov      - Genetic covariance matrix

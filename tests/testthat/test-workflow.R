@@ -25,8 +25,12 @@ test_that("compute_gencov aligns SNPs that differ between strata and LD scores",
   w <- example_workflow()
   K_tot <- ncol(w$strata$multi) - 2
 
-  ss_list <- lapply(seq_len(K_tot), function(k)
-    read.table(paste0(w$outfile, ".pheno", k), header = TRUE))
+  # Summary statistics are named after the labels listed in <outfile>.strata_info
+  info <- read.table(paste0(w$outfile, ".strata_info"), header = TRUE, sep = "\t")
+  expect_equal(nrow(info), K_tot)
+  expect_equal(info$Label[1], "casecontrol")
+  expect_true(all(file.exists(info$File)))
+  ss_list <- lapply(info$File, read.table, header = TRUE)
   lds <- read.table(paste0(w$outfile, ".ldscores"), header = TRUE)
 
   # Drop different SNPs from different strata, and give the LD scores other column names
@@ -63,4 +67,9 @@ test_that("linear runs the final GWAS and writes one row per SNP", {
   n_snps <- nrow(read.table(paste0(example_bed(), ".bim")))
   expect_equal(nrow(res), n_snps)
   expect_true(all(res$P >= 0 & res$P <= 1))
+
+  # Case-control screening and heterogeneity columns
+  expect_true(all(c("BETA_CaseControl", "P_CaseControl", "Pass_CaseControl") %in% colnames(res)))
+  expect_equal(sum(grepl("^P_Het_", colnames(res))), length(w$strata$strat_details))
+  expect_equal(res$Pass_CaseControl, res$P_CaseControl < 1e-5)
 })
